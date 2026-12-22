@@ -124,6 +124,13 @@ impl Edits {
         }
     }
 
+    /// Whether `w`, read again, still holds the chunks these came from.
+    pub fn still_in(&self, w: &Wav) -> bool {
+        let mut now = Self::from_wav(w);
+        now.tags.clone_from(&self.tags);
+        now == *self
+    }
+
     pub fn next_marker_id(&self) -> u32 {
         self.markers.iter().map(|m| m.id).max().unwrap_or(0) + 1
     }
@@ -160,6 +167,9 @@ impl Edits {
                 .collect();
             markers.sort_by_key(|m| (m.frame, m.id));
             changes.markers = Some(markers);
+        }
+        if changes != Changes::default() {
+            changes.read = Some(Box::new(saved.clone()));
         }
         changes.tags = self
             .tags

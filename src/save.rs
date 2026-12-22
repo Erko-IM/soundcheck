@@ -3,15 +3,20 @@
 //! A save writes a whole new file next to the original, reads it back, and
 //! compares its audio with the original's byte for byte; only then does the
 //! new file take the original's place, in one step. However a save ends,
-//! the original is either untouched or fully replaced.
+//! the original is either untouched or fully replaced. Where the audio can
+//! stay at its place in the file, and the disk can share it between the two,
+//! as a Mac's can, the new file starts out as a clone and only what is
+//! around the audio is written: there is nothing to copy or compare.
 
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::audio::Coded;
+use crate::edit::Edits;
 use crate::tags::{self, Block, Kind};
 use crate::wav::{self, Chunk, Marker, Wav};
 
@@ -29,26 +34,78 @@ pub struct Changes {
     /// Each tag changed, as read and as edited: in a WAV file its ID3v2 and
     /// GUANO, and in any other every kind lofty writes.
     pub tags: Vec<(Block, Block)>,
+    /// What a WAV file's own chunks held when it was read: they must hold it
+    /// still, as each is written whole and would undo another program's
+    /// changes.
+    pub read: Option<Box<Edits>>,
 }
 
 const BLOCK: usize = 1 << 20;
 
+/// How long a file has to have been left alone to be saved into.
+const SETTLED: Duration = Duration::from_secs(5);
+
+/// Refuses a file written to moments ago. A program still recording into
+/// it would go on writing to the file a save replaces, and what it wrote
+/// from then on would be lost.
+pub fn settled(path: &Path) -> Result<(), String> {
+    let (_, modified) = stamp(path)?;
+    match modified.elapsed() {
+        Ok(since) if since < SETTLED => Err(
+            "another program wrote to the file moments ago and may not be done: save again in a few seconds"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// A file's size and when it was last written to.
+fn stamp(path: &Path) -> Result<(u64, SystemTime), String> {
+    fs::metadata(path)
+        .and_then(|m| Ok((m.len(), m.modified()?)))
+        .map_err(|e| format!("cannot open: {e}"))
+}
+
 pub fn save(path: &Path, changes: &Changes, progress: &AtomicU32) -> Result<(), String> {
+    // Through a link, the file it points at is the one to change: the new
+    // file would take the link's place and leave that one as it was.
+    let target = path
+        .is_symlink()
+        .then(|| fs::canonicalize(path))
+        .transpose()
+        .map_err(|e| format!("cannot open: {e}"))?;
+    let path = target.as_deref().unwrap_or(path);
     let temp = temp_path(path);
     // Only ever a save of ours that was cut off.
     let _ = fs::remove_file(&temp);
+    let before = stamp(path)?;
+    // One that is locked or read-only says so before anything is copied: a
+    // copy of a locked file is locked too, and could not be cleared away.
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("the file is locked or read-only: {e}"))?;
     let written = (|| {
         let mut original = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
         match wav::parse(&mut original) {
             Ok(w) => {
+                if changes.read.as_ref().is_some_and(|read| !read.still_in(&w)) {
+                    return Err(tags::changed_since());
+                }
                 let tags = TagChunks::new(path, &w, changes)?;
-                write(&mut original, &w, changes, &tags, &temp, progress)?;
-                verify(&mut original, &w, changes, &tags, &temp, progress)?;
+                let shared = clone(path, &temp);
+                let copied = write(&mut original, &w, changes, &tags, &temp, shared, progress)?;
+                verify(&mut original, &w, changes, &tags, &temp, copied, progress)?;
             }
-            Err(wav::Error::NotWav) => coded(path, changes, &temp)?,
+            Err(wav::Error::NotWav) => coded(path, changes, &temp, progress)?,
             Err(e) => return Err(e.to_string()),
         }
-        keep_attributes(path, &temp)
+        keep_attributes(path, &temp)?;
+        // What something else wrote meanwhile may not be in the new file.
+        if stamp(path)? != before {
+            return Err("the file changed while it was being saved, so it was left alone".into());
+        }
+        Ok(())
     })();
     let placed = written.and_then(|()| {
         fs::rename(&temp, path).map_err(|e| format!("cannot put the new file in place: {e}"))
@@ -61,9 +118,12 @@ pub fn save(path: &Path, changes: &Changes, progress: &AtomicU32) -> Result<(), 
 }
 
 /// Tags written into a copy of a file other than WAV. Only lofty writes
-/// those, so the copy's audio, packet by packet, must be the original's,
-/// and its tags read back as edited.
-fn coded(path: &Path, changes: &Changes, temp: &Path) -> Result<(), String> {
+/// those but FLAC's, so the copy's audio, packet by packet, must be the
+/// original's, and its tags read back as edited.
+fn coded(path: &Path, changes: &Changes, temp: &Path, progress: &AtomicU32) -> Result<(), String> {
+    if let Some(head) = tags::flac_head(path, &changes.tags)? {
+        return flac(path, changes, &head, temp, progress);
+    }
     fs::copy(path, temp).map_err(|e| format!("cannot write the new file: {e}"))?;
     tags::write(temp, &changes.tags)?;
     let wrong =
@@ -72,6 +132,71 @@ fn coded(path: &Path, changes: &Changes, temp: &Path) -> Result<(), String> {
         return Err(wrong("audio"));
     }
     tags::came_out(temp, &changes.tags).map_err(|e| wrong(&e))
+}
+
+/// A copy of the FLAC file at `path` with `head` for its metadata. Its audio
+/// is the original's byte for byte, and where the new metadata takes as much
+/// room as the old, and the disk can, its very blocks.
+fn flac(
+    path: &Path,
+    changes: &Changes,
+    head: &tags::FlacHead,
+    temp: &Path,
+    progress: &AtomicU32,
+) -> Result<(), String> {
+    let failed = |e: io::Error| format!("cannot write the new file: {e}");
+    let wrong =
+        |what: &str| format!("the new file came out wrong ({what}), so nothing was changed");
+    let mut original = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+    let audio = head.old.end..original.metadata().map_err(failed)?.len();
+    let start = head.old.start + head.new.len() as u64;
+    if start == audio.start && clone(path, temp) {
+        (|| -> io::Result<()> {
+            let mut file = OpenOptions::new().write(true).open(temp)?;
+            file.seek(SeekFrom::Start(head.old.start))?;
+            file.write_all(&head.new)
+        })()
+        .map_err(failed)?;
+    } else {
+        (|| -> io::Result<()> {
+            let file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+            let mut out = Out {
+                file: BufWriter::with_capacity(BLOCK, file),
+                at: 0,
+            };
+            out.stream(&mut original, &(0..head.old.start), None)?;
+            out.put(&head.new)?;
+            out.stream(&mut original, &audio, Some(progress))?;
+            out.file.flush()
+        })()
+        .map_err(failed)?;
+        let mut copy = File::open(temp).map_err(|e| wrong(&e.to_string()))?;
+        let copied = start..start + (audio.end - audio.start);
+        let same = same_bytes(&mut original, &audio, &mut copy, &copied, progress);
+        if !same.map_err(|e| wrong(&e.to_string()))? {
+            return Err(wrong("audio"));
+        }
+    }
+    tags::came_out(temp, &changes.tags).map_err(|e| wrong(&e))
+}
+
+/// Makes `to` a copy of `from` that shares its blocks, where the disk can do
+/// that: in no time and no room, however big the file.
+#[cfg(target_os = "macos")]
+fn clone(from: &Path, to: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path = |p: &Path| CString::new(p.as_os_str().as_bytes());
+    let (Ok(from), Ok(to)) = (path(from), path(to)) else {
+        return false;
+    };
+    // SAFETY: both are valid, nul-terminated paths.
+    unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone(_from: &Path, _to: &Path) -> bool {
+    false
 }
 
 fn same_packets(a: &Path, b: &Path) -> Result<bool, String> {
@@ -109,7 +234,13 @@ impl TagChunks {
         for (saved, edited) in &changes.tags {
             match saved.kind {
                 Kind::Id3v2 => chunks.id3 = Some(tags::wav_id3_bytes(path, saved, edited)?),
-                Kind::Guano => chunks.guano = Some(tags::guano_text(edited)?),
+                Kind::Guano => {
+                    let now = tags::guano(w.guano.as_deref().unwrap_or_default());
+                    if !tags::matches(Some(&now), saved) {
+                        return Err(tags::changed_since());
+                    }
+                    chunks.guano = Some(tags::guano_text(edited)?);
+                }
                 _ => return Err(format!("{} is not kept in WAV files", saved.title())),
             }
         }
@@ -150,8 +281,7 @@ impl Out {
     }
 
     /// `body` of `from` under `id`, streamed. `wide` writes the size as
-    /// RF64's placeholder, the real one going in `ds64`. Copying the audio
-    /// is the first half of a save's progress, reading it back the second.
+    /// RF64's placeholder, the real one going in `ds64`.
     fn copy(
         &mut self,
         from: &mut File,
@@ -168,6 +298,39 @@ impl Out {
         };
         self.put(id)?;
         self.put(&size.to_le_bytes())?;
+        self.stream(from, body, progress)?;
+        if len % 2 == 1 {
+            self.put(&[0])?;
+        }
+        Ok(())
+    }
+
+    /// The audio's header, and past its `len` bytes, which are there.
+    fn pass(&mut self, len: u64, wide: bool) -> io::Result<()> {
+        let size = if wide {
+            u32::MAX
+        } else {
+            u32::try_from(len).unwrap_or(u32::MAX)
+        };
+        self.put(b"data")?;
+        self.put(&size.to_le_bytes())?;
+        self.file.seek(SeekFrom::Current(len as i64))?;
+        self.at += len;
+        if len % 2 == 1 {
+            self.put(&[0])?;
+        }
+        Ok(())
+    }
+
+    /// The bytes `body` of `from`. Copying the audio is the first half of a
+    /// save's progress, reading it back the second.
+    fn stream(
+        &mut self,
+        from: &mut File,
+        body: &Range<u64>,
+        progress: Option<&AtomicU32>,
+    ) -> io::Result<()> {
+        let len = body.end - body.start;
         from.seek(SeekFrom::Start(body.start))?;
         let mut block = vec![0; BLOCK];
         let mut left = len;
@@ -180,9 +343,6 @@ impl Out {
                 let done = (len - left) as f64 / len as f64;
                 progress.store((done * 500.0) as u32, Ordering::Relaxed);
             }
-        }
-        if len % 2 == 1 {
-            self.put(&[0])?;
         }
         Ok(())
     }
@@ -216,20 +376,24 @@ struct Written {
     guano: bool,
 }
 
+/// Writes the new file, over the clone of the original at `temp` if it is
+/// `shared`, and says whether any audio was copied.
 fn write(
     original: &mut File,
     w: &Wav,
     changes: &Changes,
     tags: &TagChunks,
     temp: &Path,
+    shared: bool,
     progress: &AtomicU32,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let failed = |e: io::Error| format!("cannot write the new file: {e}");
     let file = OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create_new(!shared)
         .open(temp)
         .map_err(failed)?;
+    let mut copied = false;
     let mut out = Out {
         file: BufWriter::with_capacity(BLOCK, file),
         at: 0,
@@ -344,7 +508,13 @@ fn write(
                     if !has_bext {
                         put(&mut out, &mut done, "bext")?;
                     }
-                    out.copy(original, b"data", &chunk.body, wide, Some(progress))?;
+                    let len = chunk.body.end - chunk.body.start;
+                    if shared && out.at + 8 == chunk.body.start && len > 0 {
+                        out.pass(len, wide)?;
+                    } else {
+                        copied = true;
+                        out.copy(original, b"data", &chunk.body, wide, Some(progress))?;
+                    }
                 }
                 None => out.copy(original, &chunk.id, &chunk.body, false, None)?,
             }
@@ -372,19 +542,24 @@ fn write(
             file.seek(SeekFrom::Start(4))?;
             file.write_all(&size.to_le_bytes())?;
         }
+        // A clone may have been longer.
+        file.set_len(total)?;
         file.sync_all()
     })()
-    .map_err(failed)
+    .map_err(failed)?;
+    Ok(copied)
 }
 
 /// Reads the new file back: its audio must be the original's to the byte,
-/// and each edited chunk must read as what was meant to go in.
+/// or where it was if none was `copied`, and each edited chunk must read as
+/// what was meant to go in.
 fn verify(
     original: &mut File,
     w: &Wav,
     changes: &Changes,
     tags: &TagChunks,
     temp: &Path,
+    copied: bool,
     progress: &AtomicU32,
 ) -> Result<(), String> {
     let wrong =
@@ -396,7 +571,11 @@ fn verify(
     {
         return Err(wrong("format"));
     }
-    let same = same_bytes(original, &w.data, &mut copy, &c.data, progress);
+    let same = if copied {
+        same_bytes(original, &w.data, &mut copy, &c.data, progress)
+    } else {
+        Ok(c.data == w.data)
+    };
     if !same.map_err(|e| wrong(&e.to_string()))? {
         return Err(wrong("audio"));
     }
@@ -488,7 +667,12 @@ fn keep_attributes(original: &Path, copy: &Path) -> Result<(), String> {
     OpenOptions::new()
         .write(true)
         .open(copy)
-        .and_then(|f| f.set_times(times))
+        .and_then(|f| {
+            f.set_times(times)?;
+            // On the disk before it takes the original's place, or a power
+            // cut soon after could leave neither.
+            f.sync_all()
+        })
         .map_err(failed)
 }
 
@@ -574,11 +758,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::audio::{self, tests::temp_file};
-    use crate::edit::Edits;
     use crate::tags::Field;
     use crate::wav::tests::{build, marker};
     use std::io::Cursor;
-    use std::time::{Duration, SystemTime};
 
     /// A copy, named `copy`, of the file `name` in testdata, for a test to
     /// change.
@@ -657,6 +839,193 @@ mod tests {
     }
 
     #[test]
+    fn any_one_field_of_any_tag_changes_or_goes_on_its_own() {
+        use lofty::ape::{ApeItem, ApeTag};
+        use lofty::config::WriteOptions;
+        use lofty::tag::{ItemValue, TagExt};
+        // An APE tag beside the other two, and enough fields in each tag
+        // for one to have others on both sides.
+        let filled = |name: &str| {
+            let path = fixture(name, &format!("one-{name}"));
+            if name == "tagged.mp3" {
+                let mut ape = ApeTag::new();
+                for key in ["Title", "Artist", "Comment"] {
+                    let value = ItemValue::Text("windy".into());
+                    ape.insert(ApeItem::new(key.into(), value).unwrap());
+                }
+                ape.save_to_path(&path, WriteOptions::default()).unwrap();
+            }
+            let saved = edits_of(&path);
+            let mut edits = saved.clone();
+            for block in &mut edits.tags {
+                match block.kind {
+                    Kind::Mp4 => block
+                        .fields
+                        .extend([added("©cmt", "windy"), added("©day", "2026")]),
+                    Kind::Id3v2 => block.fields.push(added("TDRC", "2026-05-31")),
+                    _ => {}
+                }
+            }
+            if edits != saved {
+                save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap();
+            }
+            path
+        };
+        for name in [
+            "tagged.mp3",
+            "tagged.aiff",
+            "tagged.flac",
+            "tagged.m4a",
+            "tagged.ogg",
+        ] {
+            let shape = edits_of(&filled(name)).tags;
+            for (i, block) in shape.iter().enumerate() {
+                for j in 0..block.fields.len() {
+                    for out in [false, true] {
+                        // An ID3v1 tag always has all its fields.
+                        if out && block.kind == Kind::Id3v1 {
+                            continue;
+                        }
+                        let path = filled(name);
+                        let saved = edits_of(&path);
+                        let mut edits = saved.clone();
+                        let fields = &mut edits.tags[i].fields;
+                        if out {
+                            fields.remove(j);
+                        } else {
+                            fields[j].value = "2025".into();
+                            if fields[j].key == "Track" {
+                                fields[j].value = "7".into();
+                            }
+                        }
+                        let want = edits.tags[i].clone();
+                        let changes = edits.changes(&saved).unwrap();
+                        let done = save(&path, &changes, &AtomicU32::new(0));
+                        assert_eq!(done, Ok(()), "{name} {} {j} {out}", block.title());
+                        let back = edits_of(&path).tags;
+                        assert!(tags::matches(back.get(i), &want), "{name}: {back:?}");
+                        fs::remove_file(&path).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_track_number_stays_as_it_was_written_when_another_field_changes() {
+        for name in ["tagged.flac", "tagged.ogg"] {
+            let path = fixture(name, &format!("track-{name}"));
+            let saved = edits_of(&path);
+            let mut edits = saved.clone();
+            let numbers = [added("TRACKNUMBER", "03/12"), added("DISCNUMBER", "01")];
+            edits.tags[0].fields.extend(numbers);
+            save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap();
+            let saved = edits_of(&path);
+            let mut edits = saved.clone();
+            edits.tags[0].fields[0].value = "New pier".into();
+            save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap();
+            let back = edits_of(&path);
+            let now = fields(&back.tags[0]);
+            assert!(now.contains(&("TRACKNUMBER", "03/12")), "{name}: {now:?}");
+            assert!(now.contains(&("DISCNUMBER", "01")), "{name}: {now:?}");
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_date_id3v2_cannot_keep_is_refused_with_the_ways_it_can() {
+        let path = fixture("tagged.mp3", "date.mp3");
+        let saved = edits_of(&path);
+        let mut edits = saved.clone();
+        edits.tags[0].fields.push(added("TDRC", "31 May 2026"));
+        let why = save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap_err();
+        assert!(why.contains("2026-05-31"), "{why}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_flac_keeps_its_pictures_when_a_tag_changes() {
+        use lofty::file::AudioFile;
+        use lofty::flac::FlacFile;
+        use lofty::ogg::OggPictureStorage;
+        use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
+        let read = |path: &Path| {
+            FlacFile::read_from(&mut File::open(path).unwrap(), Default::default()).unwrap()
+        };
+        let path = fixture("tagged.flac", "pictures.flac");
+        let mut file = read(&path);
+        for (kind, size) in [(PictureType::CoverFront, 5000), (PictureType::Other, 70)] {
+            let picture = Picture::unchecked(vec![7; size])
+                .pic_type(kind)
+                .mime_type(MimeType::Png)
+                .build();
+            file.insert_picture(picture, Some(PictureInformation::default()))
+                .unwrap();
+        }
+        file.save_to_path(&path, Default::default()).unwrap();
+        let pictures = read(&path).pictures().to_vec();
+        assert_eq!(pictures.len(), 2);
+        let saved = edits_of(&path);
+        assert_eq!(saved.tags[0].other.len(), 2, "{:?}", saved.tags[0].other);
+        let mut edits = saved.clone();
+        edits.tags[0].fields[0].value = "New pier".into();
+        save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap();
+        assert_eq!(read(&path).pictures(), pictures);
+        assert_eq!(edits_of(&path).tags[0].fields[0].value, "New pier");
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_flac_s_other_blocks_and_audio_stay_as_they_were_with_padding_or_without() {
+        // The blocks of a FLAC file, and what comes after them.
+        let split = |file: &[u8]| {
+            let (mut blocks, mut at) = (Vec::new(), 4);
+            loop {
+                let size = u32::from_be_bytes([0, file[at + 1], file[at + 2], file[at + 3]]);
+                let end = at + 4 + size as usize;
+                blocks.push((file[at] & 0x7F, file[at + 4..end].to_vec()));
+                if file[at] & 0x80 != 0 {
+                    return (blocks, file[end..].to_vec());
+                }
+                at = end;
+            }
+        };
+        let path = fixture("tagged.flac", "blocks.flac");
+        let (own, audio) = split(&fs::read(&path).unwrap());
+        let others = [(2, b"testdata".to_vec()), (3, vec![0; 18])];
+        for padding in [0, 40, 4096] {
+            let mut file = b"fLaC".to_vec();
+            let mut blocks = vec![own[0].clone(), others[0].clone(), own[1].clone()];
+            blocks.extend([(1, vec![0; padding]), others[1].clone()]);
+            for (i, (kind, body)) in blocks.iter().enumerate() {
+                file.push(kind | u8::from(i + 1 == blocks.len()) << 7);
+                file.extend(&(body.len() as u32).to_be_bytes()[1..]);
+                file.extend(body);
+            }
+            let head = file.len();
+            file.extend(&audio);
+            for more in [1, 30, 45, 200] {
+                fs::write(&path, &file).unwrap();
+                let saved = edits_of(&path);
+                let mut edits = saved.clone();
+                edits.tags[0].fields[0].value.push_str(&"x".repeat(more));
+                save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap();
+                let now = fs::read(&path).unwrap();
+                let (after, sound) = split(&now);
+                assert!(sound == audio, "{padding} {more}");
+                let kinds: Vec<u8> = after.iter().map(|b| b.0).filter(|k| *k != 1).collect();
+                assert_eq!(kinds, [0, 2, 4, 3]);
+                assert!(after.contains(&own[0]) && others.iter().all(|b| after.contains(b)));
+                let left = (padding + 4).checked_sub(more);
+                let stays = left.is_some_and(|left| left == 0 || left >= 4);
+                assert_eq!(now.len() - sound.len() == head, stays, "{padding} {more}");
+                assert_eq!(edits_of(&path).tags[0].fields[0].value.len(), 4 + more);
+            }
+        }
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn tags_something_else_changed_since_opening_stop_the_save_and_the_file_stays() {
         let path = fixture("tagged.mp3", "stale.mp3");
         let saved = edits_of(&path);
@@ -668,6 +1037,34 @@ mod tests {
         mine.tags[0].fields[0].value = "mine".into();
         let why = save(&path, &mine.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap_err();
         assert!(why.contains("changed since"), "{why}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn chunks_something_else_changed_since_opening_stop_the_save_too() {
+        let path = temp_file("stale.wav", &build(false, &[], &samples()));
+        let opened = edits_of(&path);
+        let save_as = |change: &dyn Fn(&mut Edits)| {
+            let mut edits = opened.clone();
+            change(&mut edits);
+            save(&path, &edits.changes(&opened).unwrap(), &AtomicU32::new(0))
+        };
+        save_as(&|theirs| {
+            theirs.markers.push(marker(1, 100, 0, "theirs"));
+            theirs.tags[0].fields.push(added("Note", "theirs"));
+        })
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let mine: [&dyn Fn(&mut Edits); 3] = [
+            &|mine| mine.markers.push(marker(1, 200, 0, "mine")),
+            &|mine| mine.bext[0] = "mine".into(),
+            &|mine| mine.tags[0].fields.push(added("Note", "mine")),
+        ];
+        for change in mine {
+            let why = save_as(change).unwrap_err();
+            assert!(why.contains("changed since"), "{why}");
+        }
         assert_eq!(fs::read(&path).unwrap(), before);
         fs::remove_file(&path).unwrap();
     }
@@ -842,6 +1239,73 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_leaves_the_audio_in_place_gives_the_file_a_copy_would() {
+        let bext = vec![b'a'; 602];
+        let info = |text: &str| wav::info_body(&[(*b"ICMT", text.into())], &[]);
+        for rf64 in [false, true] {
+            // An odd number of bytes of audio, and chunks on both sides.
+            let mut file = build(rf64, &[(b"bext", bext.clone())], &samples());
+            let end = file.len();
+            file.truncate(end - 1);
+            let size = (samples().len() * 2 - 1) as u64;
+            if rf64 {
+                file[28..36].copy_from_slice(&size.to_le_bytes());
+            } else {
+                file[end - size as usize - 5..][..4].copy_from_slice(&(size as u32).to_le_bytes());
+            }
+            file.push(0);
+            for (id, body) in [
+                (b"LIST", info("a comment that goes")),
+                (b"zoom", vec![9; 6]),
+            ] {
+                file.extend(id);
+                file.extend((body.len() as u32).to_le_bytes());
+                file.extend(&body);
+                file.extend(vec![0; body.len() % 2]);
+            }
+            for changes in [
+                Changes {
+                    markers: Some(vec![marker(1, 100, 0, "owl")]),
+                    ..Changes::default()
+                },
+                Changes {
+                    bext: Some(vec![b'b'; 602]),
+                    info: Some(Vec::new()),
+                    ..Changes::default()
+                },
+                Changes {
+                    bext: Some(vec![b'b'; 700]),
+                    ..Changes::default()
+                },
+            ] {
+                let path = temp_file("place.wav", &file);
+                let temp = temp_path(&path);
+                let mut original = File::open(&path).unwrap();
+                let w = wav::parse(&mut original).unwrap();
+                let tags = TagChunks::new(&path, &w, &changes).unwrap();
+                let mut written = |shared: bool| {
+                    let _ = fs::remove_file(&temp);
+                    let shared = shared && clone(&path, &temp);
+                    let progress = AtomicU32::new(0);
+                    let copied =
+                        write(&mut original, &w, &changes, &tags, &temp, shared, &progress)
+                            .unwrap();
+                    verify(&mut original, &w, &changes, &tags, &temp, copied, &progress).unwrap();
+                    (copied, fs::read(&temp).unwrap())
+                };
+                let (whole, in_place) = (written(false), written(true));
+                assert!(whole.0 && whole.1 == in_place.1);
+                let moves = changes.bext.as_ref().is_some_and(|b| b.len() != 602);
+                if cfg!(target_os = "macos") {
+                    assert_eq!(in_place.0, moves);
+                }
+                fs::remove_file(&temp).unwrap();
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_new_header_goes_before_the_audio_and_new_marks_after_it() {
         let file = build(false, &[], &samples());
         let changes = Changes {
@@ -916,6 +1380,40 @@ mod tests {
     }
 
     #[test]
+    fn a_file_something_else_writes_to_is_left_alone() {
+        use std::sync::atomic::AtomicBool;
+        let path = temp_file("recording.wav", &build(false, &[], &vec![5; 4_000_000]));
+        assert!(settled(&path).unwrap_err().contains("moments ago"));
+        let mut recorder = OpenOptions::new().append(true).open(&path).unwrap();
+        let (started, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let changes = Changes {
+            info: Some(vec![(*b"ICMT", "x".into())]),
+            ..Changes::default()
+        };
+        let (result, wrote) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    recorder.write_all(&[1; 64]).unwrap();
+                    started.store(true, Ordering::Relaxed);
+                }
+                recorder.metadata().unwrap().len()
+            });
+            while !started.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+            let result = save(&path, &changes, &AtomicU32::new(0));
+            done.store(true, Ordering::Relaxed);
+            (result, writer.join().unwrap())
+        });
+        assert!(result.unwrap_err().contains("changed while"));
+        assert_eq!(fs::metadata(&path).unwrap().len(), wrote);
+        let then = SystemTime::now() - 2 * SETTLED;
+        recorder.set_modified(then).unwrap();
+        assert_eq!(settled(&path), Ok(()));
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn dates_are_kept() {
         let path = temp_file("dates.wav", &build(false, &[], &samples()));
         let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -933,6 +1431,48 @@ mod tests {
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::remove_file(&path).unwrap();
         assert_eq!(modified, then);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_changes_the_file_it_points_at() {
+        let path = temp_file("linked.wav", &build(false, &[], &samples()));
+        let link = path.with_extension("link.wav");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let info = [(*b"ICMT", "x".to_owned())];
+        let changes = Changes {
+            info: Some(info.to_vec()),
+            ..Changes::default()
+        };
+        save(&link, &changes, &AtomicU32::new(0)).unwrap();
+        assert!(link.is_symlink());
+        fs::remove_file(&link).unwrap();
+        let w = wav::parse(&mut File::open(&path).unwrap()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(w.info, info);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_file_is_refused_and_leaves_no_copy_behind() {
+        let path = fixture("tagged.flac", "locked.flac");
+        let flag = |flag: &str| {
+            let run = std::process::Command::new("chflags")
+                .arg(flag)
+                .arg(&path)
+                .status();
+            assert!(run.unwrap().success());
+        };
+        let saved = edits_of(&path);
+        let mut edits = saved.clone();
+        edits.tags[0].fields[0].value = "New pier".into();
+        flag("uchg");
+        let result = save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0));
+        flag("nouchg");
+        fs::remove_file(&path).unwrap();
+        assert!(result.unwrap_err().contains("locked"));
+        assert!(!temp_path(&path).exists());
     }
 
     #[cfg(unix)]

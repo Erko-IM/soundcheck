@@ -626,8 +626,8 @@ impl Planned {
 /// The new name of each chosen file, in order, and what stands in the way
 /// of any. Unchosen files get `None` and take no number.
 pub fn plan(files: &[Candidate], chosen: &[bool], rules: &Rules) -> Vec<Option<Planned>> {
-    let regex = match compile(&rules.regex) {
-        Ok(regex) => regex,
+    let patterns = match Patterns::new(rules) {
+        Ok(patterns) => patterns,
         Err(why) => {
             return files
                 .iter()
@@ -653,7 +653,7 @@ pub fn plan(files: &[Candidate], chosen: &[bool], rules: &Rules) -> Vec<Option<P
             chosen.then(|| {
                 let number = inserted;
                 inserted += rules.add.step;
-                let named = new_name(file, rules, regex.as_ref(), now, &mut counter, number);
+                let named = new_name(file, rules, &patterns, now, &mut counter, number);
                 let (name, problem) = match named {
                     Ok(name) => {
                         let problem = invalid(&name).map(Problem::Invalid);
@@ -732,6 +732,29 @@ fn compile(rule: &RegexRule) -> Result<Option<Regex>, String> {
         .map_err(|e| format!("the regular expression does not work: {e}"))
 }
 
+/// What the rules look for, compiled once for all the files: compiling one
+/// takes far longer than finding it in a name.
+struct Patterns {
+    regex: Option<Regex>,
+    find: Option<Regex>,
+    crop: Option<Regex>,
+}
+
+impl Patterns {
+    fn new(rules: &Rules) -> Result<Self, String> {
+        let any_case = |text: &str, wanted: bool| {
+            (wanted && !text.is_empty())
+                .then(|| Regex::new(&format!("(?i){}", regex::escape(text))).ok())
+                .flatten()
+        };
+        Ok(Self {
+            regex: compile(&rules.regex)?,
+            find: any_case(&rules.replace.find, !rules.replace.match_case),
+            crop: any_case(&rules.remove.crop_at, rules.remove.crop != Crop::Off),
+        })
+    }
+}
+
 /// Runs the numbering rule's counter along the chosen files.
 struct Counter {
     next: i64,
@@ -782,13 +805,13 @@ impl Counter {
 fn new_name(
     file: &Candidate,
     rules: &Rules,
-    regex: Option<&Regex>,
+    patterns: &Patterns,
     now: NaiveDateTime,
     counter: &mut Counter,
     inserted: i64,
 ) -> Result<String, Problem> {
     let (mut stem, mut ext) = split(&file.name());
-    if let Some(regex) = regex {
+    if let Some(regex) = &patterns.regex {
         let replace = groups(&rules.regex.replace);
         if rules.regex.extension {
             let whole = join(&stem, &ext);
@@ -803,9 +826,9 @@ fn new_name(
         NameMode::Fixed => rules.name.fixed.clone(),
         NameMode::Reverse => stem.chars().rev().collect(),
     };
-    stem = replace(&stem, &rules.replace);
+    stem = replace(&stem, &rules.replace, patterns.find.as_ref());
     stem = recase(&stem, &rules.case);
-    stem = remove(&stem, &rules.remove);
+    stem = remove(&stem, &rules.remove, patterns.crop.as_ref());
     stem = shift(&stem, &rules.moves);
     stem = add(&stem, &rules.add, inserted);
     if rules.date.side != Side::Off {
@@ -905,19 +928,19 @@ fn groups(replace: &str) -> String {
     out
 }
 
-fn replace(stem: &str, rule: &ReplaceRule) -> String {
+/// `find` is what the rule looks for, where the case does not matter.
+fn replace(stem: &str, rule: &ReplaceRule, find: Option<&Regex>) -> String {
     if rule.find.is_empty() {
         return stem.to_owned();
     }
     if rule.match_case {
         return stem.replace(&rule.find, &rule.with);
     }
-    let pattern = regex::escape(&rule.find);
-    match Regex::new(&format!("(?i){pattern}")) {
-        Ok(regex) => regex
+    match find {
+        Some(regex) => regex
             .replace_all(stem, regex::NoExpand(&rule.with))
             .into_owned(),
-        Err(_) => stem.to_owned(),
+        None => stem.to_owned(),
     }
 }
 
@@ -984,7 +1007,8 @@ fn title_word(word: &str) -> String {
     }
 }
 
-fn remove(stem: &str, rule: &RemoveRule) -> String {
+/// `crop` finds where the rule crops.
+fn remove(stem: &str, rule: &RemoveRule, crop: Option<&Regex>) -> String {
     let mut chars: Vec<char> = stem.chars().collect();
     let first = rule.first.min(chars.len());
     chars.drain(..first);
@@ -1011,17 +1035,12 @@ fn remove(stem: &str, rule: &RemoveRule) -> String {
             }
         });
     }
-    if rule.crop != Crop::Off && !rule.crop_at.is_empty() {
-        let at = Regex::new(&format!("(?i){}", regex::escape(&rule.crop_at)))
-            .ok()
-            .and_then(|r| r.find(&s).map(|m| m.range()));
-        if let Some(at) = at {
-            s = match rule.crop {
-                Crop::Off => s,
-                Crop::Before => s[at.start..].to_owned(),
-                Crop::After => s[..at.end].to_owned(),
-            };
-        }
+    if let Some(at) = crop.and_then(|r| r.find(&s).map(|m| m.range())) {
+        s = match rule.crop {
+            Crop::Off => s,
+            Crop::Before => s[at.start..].to_owned(),
+            Crop::After => s[..at.end].to_owned(),
+        };
     }
     if rule.digits {
         s.retain(|c| !c.is_ascii_digit());
@@ -1201,14 +1220,25 @@ fn roman(mut n: u64) -> String {
     out
 }
 
-/// Renames each `from` to its `to`, all or none. Every file first takes a
-/// name no other has, then its new one, so names can swap and pass along a
-/// chain; if any step fails, every file done so far goes back.
+/// Renames each `from` to its `to`, all or none. Where a new name is taken
+/// as the batch starts, every file first takes a name no other has, then its
+/// new one, so names can swap and pass along a chain; if any step fails,
+/// every file done so far goes back.
 pub fn execute(renames: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let renames: Vec<&(PathBuf, PathBuf)> = renames.iter().filter(|(a, b)| a != b).collect();
+    // Otherwise each goes straight to its new name, so soundcheck stopped
+    // halfway leaves no file under a parking name.
+    let taken = renames
+        .iter()
+        .any(|(_, to)| fs::symlink_metadata(to).is_ok());
     let mut parked: Vec<PathBuf> = Vec::with_capacity(renames.len());
     for (i, (from, _)) in renames.iter().enumerate() {
-        match park(from, i) {
+        let place = if taken {
+            park(from, i)
+        } else {
+            Ok(from.clone())
+        };
+        match place {
             Ok(temp) => parked.push(temp),
             Err(e) => {
                 let back = unpark(&renames, &parked, 0);
@@ -1233,11 +1263,13 @@ pub fn execute(renames: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Moves `from` to a hidden name beside it that no file has.
+/// Moves `from` to a hidden name beside it that no file has, with its own
+/// in it, as much as fits, to know it by should it be left there.
 fn park(from: &Path, index: usize) -> io::Result<PathBuf> {
+    let name: String = file_name(from).chars().take(50).collect();
     for attempt in 0..100 {
         let temp = from.with_file_name(format!(
-            ".soundcheck-renaming-{}-{index}-{attempt}",
+            ".soundcheck-renaming-{}-{index}-{attempt}-{name}",
             std::process::id()
         ));
         match rename_new(from, &temp) {
@@ -1259,7 +1291,7 @@ fn unpark(renames: &[&(PathBuf, PathBuf)], parked: &[PathBuf], start: usize) -> 
         .iter()
         .enumerate()
         .skip(start)
-        .filter(|(i, temp)| rename_new(temp, &renames[*i].0).is_err())
+        .filter(|(i, temp)| **temp != renames[*i].0 && rename_new(temp, &renames[*i].0).is_err())
         .map(|(_, temp)| temp.to_path_buf())
         .collect()
 }
@@ -1704,6 +1736,27 @@ mod tests {
             ("A".to_owned(), "B".to_owned(), "C".to_owned())
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_batch_onto_free_names_that_cannot_finish_goes_back_too() {
+        let dir = std::env::temp_dir().join(format!("soundcheck-direct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n);
+        for name in ["a.wav", "b.wav"] {
+            std::fs::write(p(name), name).unwrap();
+        }
+        // The second has no folder to go in.
+        let batch = vec![(p("a.wav"), p("x.wav")), (p("b.wav"), p("none/y.wav"))];
+        let error = execute(&batch).unwrap_err();
+        assert!(error.starts_with("Nothing renamed"), "{error}");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["a.wav", "b.wav"]);
     }
 
     #[test]

@@ -6,17 +6,19 @@
 //! as it was, and so does every text field left alone.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 use lofty::TextEncoding;
 use lofty::ape::{ApeItem, ApeTag};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType};
+use lofty::flac::FlacFile;
 use lofty::id3::v1::Id3v1Tag;
 use lofty::id3::v2::{
     CommentFrame, ExtendedTextFrame, ExtendedUrlFrame, Frame, FrameId, Id3v2Tag, Id3v2Version,
-    TextInformationFrame, UnsynchronizedTextFrame, UrlLinkFrame,
+    TextInformationFrame, TimestampFrame, UnsynchronizedTextFrame, UrlLinkFrame,
 };
 use lofty::iff::aiff::{AiffFile, AiffTextChunks};
 use lofty::iff::wav::WavFile;
@@ -25,6 +27,7 @@ use lofty::mpeg::MpegFile;
 use lofty::ogg::tag::VorbisComments;
 use lofty::ogg::{OggPictureStorage, OpusFile, SpeexFile, VorbisFile};
 use lofty::probe::Probe;
+use lofty::tag::items::Timestamp;
 use lofty::tag::{ItemValue, TagExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +386,15 @@ pub(crate) fn fourcc_key(code: &[u8; 4]) -> String {
     code.iter().map(|&b| char::from(b)).collect()
 }
 
+/// Reads Vorbis comments as the file has them: lofty's own conversions make
+/// a `TRACKNUMBER` of `03/12` a `3` and a `TRACKTOTAL` of `12`, which a save
+/// would then write.
+fn as_stored() -> ParseOptions {
+    ParseOptions::new()
+        .read_properties(false)
+        .implicit_conversions(false)
+}
+
 /// What kind of file lofty takes the one at `path` for. It takes any that
 /// has what looks like an MPEG frame near its start for an MP3, and would put
 /// an ID3 tag in front of it: a file that starts as a container only
@@ -411,6 +423,7 @@ pub fn read(path: &Path) -> Option<Vec<Block>> {
     // lofty looks for a frame a byte at a time.
     let mut file = BufReader::new(File::open(path).ok()?);
     let options = ParseOptions::new().read_properties(false);
+    let as_stored = as_stored();
     let blocks = match file_type {
         FileType::Mpeg => {
             let f = MpegFile::read_from(&mut file, options).ok()?;
@@ -426,29 +439,29 @@ pub fn read(path: &Path) -> Option<Vec<Block>> {
             blocks
         }
         FileType::Flac => {
-            let f = lofty::flac::FlacFile::read_from(&mut file, options).ok()?;
-            let mut blocks = vec![vorbis_block(f.vorbis_comments())];
+            let f = FlacFile::read_from(&mut file, as_stored).ok()?;
+            let mut blocks = vec![vorbis_block(&flac_tag(&f))];
             blocks.extend(f.id3v2().map(|t| Block {
                 read_only: true,
                 ..id3v2_block(Some(t))
             }));
             blocks
         }
-        FileType::Vorbis => vec![vorbis_block(Some(
-            VorbisFile::read_from(&mut file, options)
+        FileType::Vorbis => vec![vorbis_block(
+            VorbisFile::read_from(&mut file, as_stored)
                 .ok()?
                 .vorbis_comments(),
-        ))],
-        FileType::Opus => vec![vorbis_block(Some(
-            OpusFile::read_from(&mut file, options)
+        )],
+        FileType::Opus => vec![vorbis_block(
+            OpusFile::read_from(&mut file, as_stored)
                 .ok()?
                 .vorbis_comments(),
-        ))],
-        FileType::Speex => vec![vorbis_block(Some(
-            SpeexFile::read_from(&mut file, options)
+        )],
+        FileType::Speex => vec![vorbis_block(
+            SpeexFile::read_from(&mut file, as_stored)
                 .ok()?
                 .vorbis_comments(),
-        ))],
+        )],
         FileType::Mp4 => vec![mp4_block(
             Mp4File::read_from(&mut file, options).ok()?.ilst(),
         )],
@@ -467,11 +480,8 @@ pub fn read(path: &Path) -> Option<Vec<Block>> {
 /// pictures, which are passed over unread: each can be megabytes.
 pub fn read_flac_text(path: &Path) -> Option<Vec<Block>> {
     let mut file = File::open(path).ok()?;
-    let options = ParseOptions::new()
-        .read_properties(false)
-        .read_cover_art(false);
-    let f = lofty::flac::FlacFile::read_from(&mut file, options).ok()?;
-    let mut blocks = vec![vorbis_block(f.vorbis_comments())];
+    let f = FlacFile::read_from(&mut file, as_stored().read_cover_art(false)).ok()?;
+    let mut blocks = vec![vorbis_block(&flac_tag(&f))];
     blocks.extend(f.id3v2().map(|t| id3v2_block(Some(t))));
     Some(blocks)
 }
@@ -565,20 +575,18 @@ pub fn write(path: &Path, changed: &[(Block, Block)]) -> Result<(), String> {
             }
             Kind::Vorbis => {
                 let mut tag = match file_type {
-                    FileType::Flac => lofty::flac::FlacFile::read_from(&mut file, options())
-                        .map_err(failed)?
-                        .vorbis_comments()
-                        .cloned()
-                        .unwrap_or_default(),
-                    FileType::Vorbis => VorbisFile::read_from(&mut file, options())
-                        .map_err(failed)?
-                        .vorbis_comments()
-                        .clone(),
-                    FileType::Opus => OpusFile::read_from(&mut file, options())
+                    FileType::Flac => {
+                        flac_tag(&FlacFile::read_from(&mut file, as_stored()).map_err(failed)?)
+                    }
+                    FileType::Vorbis => VorbisFile::read_from(&mut file, as_stored())
                         .map_err(failed)?
                         .vorbis_comments()
                         .clone(),
-                    FileType::Speex => SpeexFile::read_from(&mut file, options())
+                    FileType::Opus => OpusFile::read_from(&mut file, as_stored())
+                        .map_err(failed)?
+                        .vorbis_comments()
+                        .clone(),
+                    FileType::Speex => SpeexFile::read_from(&mut file, as_stored())
                         .map_err(failed)?
                         .vorbis_comments()
                         .clone(),
@@ -614,6 +622,113 @@ pub fn write(path: &Path, changed: &[(Block, Block)]) -> Result<(), String> {
     Ok(())
 }
 
+/// FLAC's Vorbis comments and padding blocks, by their numbers, the most a
+/// block holds, and the padding a file gets once its own is used up.
+const FLAC_COMMENTS: u8 = 4;
+const FLAC_PADDING: u8 = 1;
+const FLAC_BLOCK_MAX: usize = (1 << 24) - 1;
+const FLAC_NEW_PADDING: usize = 8192;
+
+/// A FLAC file's metadata blocks after an edit.
+pub struct FlacHead {
+    /// Where the file has its own, which end where its audio starts.
+    pub old: Range<u64>,
+    /// As many bytes as `old`, wherever the file's padding makes up for the
+    /// difference, so its audio can stay where it is.
+    pub new: Vec<u8>,
+}
+
+/// The metadata of the FLAC file at `path` with its Vorbis comments as
+/// `changed` has them, and every other block but padding byte for byte; or
+/// `None` for another kind of file or of change.
+pub fn flac_head(path: &Path, changed: &[(Block, Block)]) -> Result<Option<FlacHead>, String> {
+    let [(saved, edited)] = changed else {
+        return Ok(None);
+    };
+    let failed = |e: io::Error| format!("its tags cannot be read: {e}");
+    let mut file = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+    let Some((start, mut blocks)) = flac_blocks(&mut file).map_err(failed)? else {
+        return Ok(None);
+    };
+    if saved.kind != Kind::Vorbis {
+        return Ok(None);
+    }
+    let old = start..file.stream_position().map_err(failed)?;
+    file.rewind().map_err(failed)?;
+    let read = FlacFile::read_from(&mut file, as_stored())
+        .map_err(|e| format!("its tags cannot be read: {e}"))?;
+    let mut tag = flac_tag(&read);
+    apply_vorbis(&mut tag, saved, edited)?;
+    // The file's own pictures stay in their blocks.
+    let among = read.vorbis_comments().map_or(0, |t| t.pictures().len());
+    while tag.pictures().len() > among {
+        tag.remove_picture(among);
+    }
+    let mut comments = Vec::new();
+    tag.dump_to(&mut comments, WriteOptions::default())
+        .map_err(|e| format!("its tags cannot be written: {e}"))?;
+    if comments.len() > FLAC_BLOCK_MAX {
+        return Err("a FLAC file holds at most 16 MB of tags".into());
+    }
+    let at = blocks
+        .iter()
+        .take_while(|(kind, _)| *kind != FLAC_COMMENTS)
+        .filter(|(kind, _)| *kind != FLAC_PADDING)
+        .count();
+    blocks.retain(|(kind, _)| !matches!(*kind, FLAC_COMMENTS | FLAC_PADDING));
+    blocks.insert(at, (FLAC_COMMENTS, comments));
+    let used: usize = blocks.iter().map(|(_, body)| 4 + body.len()).sum();
+    // A block of padding takes four bytes besides what it holds.
+    match ((old.end - old.start) as usize).checked_sub(used) {
+        Some(0) => {}
+        Some(left) if (4..=4 + FLAC_BLOCK_MAX).contains(&left) => {
+            blocks.push((FLAC_PADDING, vec![0; left - 4]));
+        }
+        _ => blocks.push((FLAC_PADDING, vec![0; FLAC_NEW_PADDING])),
+    }
+    let mut new = Vec::new();
+    let last = blocks.len() - 1;
+    for (i, (kind, body)) in blocks.iter().enumerate() {
+        new.push(u8::from(i == last) << 7 | kind);
+        new.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        new.extend_from_slice(body);
+    }
+    Ok(Some(FlacHead { old, new }))
+}
+
+/// Where the metadata blocks of a FLAC file start, and each one's type and
+/// body, leaving `file` where its audio starts; `None` for any other file.
+#[allow(clippy::type_complexity)]
+fn flac_blocks(file: &mut File) -> io::Result<Option<(u64, Vec<(u8, Vec<u8>)>)>> {
+    let mut head = [0; 10];
+    file.read_exact(&mut head)?;
+    let mut start = 0;
+    // Some taggers put an ID3v2 tag in front.
+    if head.starts_with(b"ID3") {
+        let size = head[6..10]
+            .iter()
+            .fold(0, |size, &b| (size << 7) | u64::from(b & 0x7F));
+        start = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut magic = [0; 4];
+    if file.read_exact(&mut magic).is_err() || &magic != b"fLaC" {
+        return Ok(None);
+    }
+    let mut blocks = Vec::new();
+    loop {
+        let mut header = [0; 4];
+        file.read_exact(&mut header)?;
+        let size = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        let mut body = vec![0; size as usize];
+        file.read_exact(&mut body)?;
+        blocks.push((header[0] & 0x7F, body));
+        if header[0] & 0x80 != 0 {
+            return Ok(Some((start + 4, blocks)));
+        }
+    }
+}
+
 /// Whether the tags read back from `path` are those `changed` meant, each
 /// block compared by its text and the rest, not by where fields came from.
 pub fn came_out(path: &Path, changed: &[(Block, Block)]) -> Result<(), String> {
@@ -628,9 +743,18 @@ pub fn came_out(path: &Path, changed: &[(Block, Block)]) -> Result<(), String> {
 
 /// Whether `back`, a tag read back after a save, holds what `edited` did:
 /// the same text and the rest, or nothing at all where nothing was left.
+/// In any order: lofty moves an MP4 atom or an APE item it changes to the
+/// end, and an ID3v2.3 date, and the order means nothing in any of them.
 pub fn matches(back: Option<&Block>, edited: &Block) -> bool {
+    fn sorted(block: &Block) -> (Vec<(&str, &str)>, Vec<String>) {
+        let (mut fields, other) = block.content();
+        let mut other = other.to_vec();
+        fields.sort_unstable();
+        other.sort_unstable();
+        (fields, other)
+    }
     match back {
-        Some(back) => back.content() == edited.content(),
+        Some(back) => sorted(back) == sorted(edited),
         None => edited.fields.is_empty() && edited.other.is_empty(),
     }
 }
@@ -653,6 +777,7 @@ fn id3v2_text(frame: &Frame<'_>) -> Option<(String, String)> {
     let values = |text: &str| text.replace('\0', "; ");
     Some(match frame {
         Frame::Text(t) => (frame.id_str().to_owned(), values(&t.value)),
+        Frame::Timestamp(t) => (frame.id_str().to_owned(), t.timestamp.to_string()),
         Frame::UserText(t) => (format!("TXXX:{}", t.description), values(&t.content)),
         Frame::Comment(c) => (named("COMM", &c.description), c.content.to_string()),
         Frame::UnsynchronizedText(u) => (named("USLT", &u.description), u.content.to_string()),
@@ -704,6 +829,7 @@ fn apply_id3v2(tag: &mut Id3v2Tag, saved: &Block, edited: &Block) -> Result<bool
         TextEncoding::UTF8
     };
     let mut at = 0;
+    let mut failed = None;
     tag.retain_mut(|frame| {
         if id3v2_text(frame).is_none() {
             return true;
@@ -717,19 +843,44 @@ fn apply_id3v2(tag: &mut Id3v2Tag, saved: &Block, edited: &Block) -> Result<bool
             .fields
             .get(index)
             .is_some_and(|s| s.value != field.value)
+            && let Err(why) = set_id3v2_text(frame, &field.value, encoding)
         {
-            set_id3v2_text(frame, &field.value, encoding);
+            failed = Some(why);
         }
         true
     });
+    if let Some(why) = failed {
+        return Err(why);
+    }
     for field in edited.fields.iter().filter(|f| f.from.is_none()) {
         Kind::Id3v2.check_key(&field.key)?;
-        tag.insert(new_id3v2_frame(&field.key, &field.value, encoding)?);
+        tag.insert(match field.key.as_str() {
+            "TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG" => Frame::Timestamp(TimestampFrame::new(
+                FrameId::new(field.key.clone()).map_err(|e| e.to_string())?,
+                encoding,
+                timestamp(&field.value)?,
+            )),
+            _ => new_id3v2_frame(&field.key, &field.value, encoding)?,
+        });
     }
     Ok(v3)
 }
 
-fn set_id3v2_text(frame: &mut Frame<'_>, value: &str, encoding: TextEncoding) {
+/// A date as ID3v2 keeps one, which reads back only as it writes it.
+fn timestamp(text: &str) -> Result<Timestamp, String> {
+    text.parse::<Timestamp>()
+        .ok()
+        .filter(|t| t.to_string() == text)
+        .ok_or_else(|| {
+            format!("ID3v2 keeps a date as 2026, 2026-05-31 or 2026-05-31T21:30:00, not {text:?}")
+        })
+}
+
+fn set_id3v2_text(
+    frame: &mut Frame<'_>,
+    value: &str,
+    encoding: TextEncoding,
+) -> Result<(), String> {
     let value = value.to_owned();
     match frame {
         Frame::Text(t) => {
@@ -755,8 +906,13 @@ fn set_id3v2_text(frame: &mut Frame<'_>, value: &str, encoding: TextEncoding) {
             u.encoding = encoding;
             u.content = value.into();
         }
+        Frame::Timestamp(t) => {
+            t.encoding = encoding;
+            t.timestamp = timestamp(&value)?;
+        }
         _ => {}
     }
+    Ok(())
 }
 
 pub(crate) fn new_id3v2_frame(
@@ -887,15 +1043,24 @@ fn apply_ape(tag: &mut ApeTag, saved: &Block, edited: &Block) -> Result<(), Stri
     Ok(())
 }
 
-fn vorbis_block(tag: Option<&VorbisComments>) -> Block {
-    let fields = tag.map_or_else(Vec::new, |t| {
-        t.items()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect()
-    });
-    let other = tag
-        .map(|t| t.pictures().iter().map(|(p, _)| picture(p)).collect())
-        .unwrap_or_default();
+/// A FLAC file's Vorbis comments with its pictures among them. The file
+/// keeps those in blocks of their own, which lofty hands out apart from the
+/// comments but writes anew from the comments' alone, dropping any missing
+/// there.
+fn flac_tag(file: &FlacFile) -> VorbisComments {
+    let mut tag = file.vorbis_comments().cloned().unwrap_or_default();
+    for (picture, info) in file.pictures() {
+        let _ = tag.insert_picture(picture.clone(), Some(*info));
+    }
+    tag
+}
+
+fn vorbis_block(tag: &VorbisComments) -> Block {
+    let fields = tag
+        .items()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let other = tag.pictures().iter().map(|(p, _)| picture(p)).collect();
     Block::new(Kind::Vorbis, fields, other)
 }
 
@@ -908,7 +1073,7 @@ fn picture(p: &lofty::picture::Picture) -> String {
 }
 
 fn apply_vorbis(tag: &mut VorbisComments, saved: &Block, edited: &Block) -> Result<(), String> {
-    if vorbis_block(Some(tag)).content() != saved.content() {
+    if vorbis_block(tag).content() != saved.content() {
         return Err(changed_since());
     }
     for field in edited.fields.iter().filter(|f| f.from.is_none()) {
@@ -1076,7 +1241,7 @@ fn apply_aiff(tag: &mut AiffTextChunks, saved: &Block, edited: &Block) -> Result
     Ok(())
 }
 
-fn changed_since() -> String {
+pub(crate) fn changed_since() -> String {
     "its tags changed since it was opened; open it again to see them".into()
 }
 

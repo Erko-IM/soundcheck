@@ -1259,8 +1259,11 @@ impl App {
         self.saving = Some(running);
         let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| save::save(&path, &changes, &progress))
-                .unwrap_or_else(|_| Err("saving crashed; the file is as it was".into()));
+            let result = std::panic::catch_unwind(|| {
+                save::settled(&path)?;
+                save::save(&path, &changes, &progress)
+            })
+            .unwrap_or_else(|_| Err("saving crashed; the file is as it was".into()));
             let _ = tx.send(Job::Saved { generation, result });
             ctx.request_repaint();
         });
@@ -4116,6 +4119,10 @@ mod tests {
                     .collect();
                 let bytes = crate::wav::tests::build(false, &[], &samples);
                 std::fs::write(folder.join(name), bytes).unwrap();
+                // One written to moments ago is not saved into.
+                let file = std::fs::File::options().write(true).open(folder.join(name));
+                let before = SystemTime::now() - Duration::from_secs(60);
+                file.unwrap().set_modified(before).unwrap();
             }
             let ctx = egui::Context::default();
             let creation = eframe::CreationContext::_new_kittest(ctx.clone());

@@ -230,8 +230,10 @@ pub fn parse<R: Read + Seek>(file: &mut R) -> Result<Wav, Error> {
     let mut adtl = Adtl::default();
     let mut chunks = Vec::new();
 
-    let mut pos = 12;
-    loop {
+    let mut pos = 12u64;
+    // Up to where the file ended at the start: one still being recorded
+    // goes on past it, and there is no chunk to find there.
+    while pos.saturating_add(8) <= len {
         let header = bytes(file, pos, 8)?;
         let (Some(id), Some(size)) = (le::<4>(&header, 0), u32_at(&header, 4)) else {
             break;
@@ -665,6 +667,34 @@ pub(crate) mod tests {
         let mut file = build(false, &[], &[7; 100]);
         file.truncate(file.len() - 50);
         assert_eq!(parse(&mut Cursor::new(&file)).unwrap().frames(), 75);
+    }
+
+    /// A file that grew after its length was asked for.
+    struct Growing(Cursor<Vec<u8>>, u64);
+
+    impl Read for Growing {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.0.read(out)
+        }
+    }
+
+    impl Seek for Growing {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            match to {
+                SeekFrom::End(0) => Ok(self.1),
+                to => self.0.seek(to),
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_that_grows_while_it_is_read_ends_where_it_did_at_first() {
+        let mut file = build(false, &[], &[7; 100]);
+        let len = file.len() as u64;
+        file.extend([1; 64]);
+        let w = parse(&mut Growing(Cursor::new(file), len)).unwrap();
+        assert_eq!((w.frames(), w.data.end), (100, len));
+        assert_eq!(w.chunks.len(), 2);
     }
 
     #[test]
