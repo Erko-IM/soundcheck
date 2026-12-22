@@ -20,6 +20,9 @@ mod mp4;
 mod pcm;
 mod vorbis;
 
+pub use carry::tag_name;
+pub use pcm::caf_info;
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};

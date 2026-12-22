@@ -16,7 +16,7 @@ use eframe::egui::{self, Color32, RichText, TextEdit};
 use rayon::prelude::*;
 
 use crate::audio::{self, Opened};
-use crate::explorer::{is_audio, natural};
+use crate::explorer::{folded, is_audio, natural};
 use crate::tags::Kind;
 
 /// Files read at once: enough to keep a fast disk busy, few enough to
@@ -229,8 +229,9 @@ pub fn parse_length(text: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value * scale)
 }
 
-/// The words of a search, lowercased: a phrase in quotes is one word, and
-/// a leading `*`, as in `*.wav`, is dropped.
+/// The words of a search, folded as what they are looked for in is: a
+/// phrase in quotes is one word, and a leading `*`, as in `*.wav`, is
+/// dropped.
 fn words(query: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut rest = query;
@@ -249,7 +250,7 @@ fn words(query: &str) -> Vec<String> {
                 (&rest[..end], &rest[end..])
             }
         };
-        let word = word.trim_start_matches('*').to_lowercase();
+        let word = folded(word.trim_start_matches('*'));
         if !word.trim().is_empty() {
             words.push(word);
         }
@@ -324,11 +325,11 @@ pub struct Entry {
     pub name: String,
     /// Lowercase, as the formats list it.
     extension: String,
-    /// Size and time on the disk when read, to tell whether it has changed.
-    stamp: (u64, Option<SystemTime>),
+    /// What [`stamp`] made of the file when it was read.
+    stamp: (u64, Option<SystemTime>, bool),
     /// Label and value of everything the file says about itself.
     fields: Vec<(String, String)>,
-    /// The name and every value, lowercased, for matching.
+    /// The name and every value, folded for matching.
     text: String,
     pub seconds: Option<f64>,
     dates: Vec<(DateKind, Stamp)>,
@@ -346,7 +347,7 @@ impl Entry {
     fn matched_in(&self, words: &[String]) -> Vec<&str> {
         let mut labels: Vec<&str> = Vec::new();
         for (label, value) in &self.fields {
-            let value = value.to_lowercase();
+            let value = folded(value);
             if words.iter().any(|w| value.contains(w.as_str())) && !labels.contains(&label.as_str())
             {
                 labels.push(label);
@@ -354,6 +355,27 @@ impl Entry {
         }
         labels
     }
+}
+
+/// Size and time on the disk, and whether the contents are there, to tell
+/// whether a file has changed since it was read.
+fn stamp(disk: &fs::Metadata) -> (u64, Option<SystemTime>, bool) {
+    (disk.len(), disk.modified().ok(), away(disk))
+}
+
+/// Whether the disk has only a file's name, size and dates, its contents
+/// being in iCloud Drive or the like: reading any of them fetches them all.
+#[cfg(target_os = "macos")]
+fn away(disk: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    /// From `sys/stat.h`.
+    const SF_DATALESS: u32 = 0x4000_0000;
+    disk.st_flags() & SF_DATALESS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn away(_: &fs::Metadata) -> bool {
+    false
 }
 
 /// The file at `path` read for searching: its metadata and tags, its
@@ -370,10 +392,15 @@ fn read(path: &Path, disk: &fs::Metadata) -> Entry {
     let mut fields = Vec::new();
     let mut dates = Vec::new();
     let mut seconds = None;
-    // A decoder panic on a damaged file leaves that file unread, and the
-    // search going.
-    let opened = std::panic::catch_unwind(|| audio::open(path))
-        .unwrap_or_else(|_| Err("reading it crashed".into()));
+    // A search must not fetch every recording it looks through.
+    let opened = if away(disk) {
+        Err("only in the cloud, so found by its name and folder until it is downloaded".into())
+    } else {
+        // A decoder panic on a damaged file leaves that file unread, and
+        // the search going.
+        std::panic::catch_unwind(|| audio::glance(path))
+            .unwrap_or_else(|_| Err("reading it crashed".into()))
+    };
     let error = match opened {
         Ok(opened) => {
             if opened.info.frames > 0 {
@@ -397,13 +424,13 @@ fn read(path: &Path, disk: &fs::Metadata) -> Entry {
     let text = std::iter::once(name.as_str())
         .chain(fields.iter().map(|(_, v)| v.as_str()))
         .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
+        .join("\n");
+    let text = folded(&text);
     Entry {
         path: path.to_owned(),
         name,
         extension,
-        stamp: (disk.len(), modified),
+        stamp: stamp(disk),
         fields,
         text,
         seconds,
@@ -433,6 +460,10 @@ fn describe(
         recorded.extend(time.map(|t| Stamp::second(date.start.date().and_time(t))));
     }
     let Some(edits) = &opened.edits else {
+        if recorded.is_empty() {
+            let rows = opened.details.sections.iter().flat_map(|(_, rows)| rows);
+            recorded.extend(carried(rows.map(|(key, value)| (&key[..], &value[..]))));
+        }
         dates.extend(recorded.into_iter().map(|s| (DateKind::Recorded, s)));
         return;
     };
@@ -495,7 +526,33 @@ fn describe(
             }
         }
     }
+    if recorded.is_empty() {
+        let fields = edits.tags.iter().flat_map(|block| &block.fields);
+        recorded.extend(carried(fields.map(|f| (&f.key[..], &f.value[..]))));
+    }
     dates.extend(recorded.into_iter().map(|s| (DateKind::Recorded, s)));
+}
+
+/// When a recording was made by the `fields` a conversion from WAV leaves in
+/// another format, whatever the format puts before their names: Broadcast
+/// WAV's date and time, GUANO's timestamp, or an AudioMoth's comment.
+fn carried<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Stamp> {
+    let fields: Vec<(String, &str)> = fields
+        .map(|(key, value)| (key.to_ascii_uppercase(), value.trim()))
+        .collect();
+    let named = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, value)| key.ends_with(name) && !value.is_empty())
+            .map(|(_, value)| *value)
+    };
+    let broadcast = named("BWF_ORIGINATION_DATE").and_then(|date| {
+        let time = named("BWF_ORIGINATION_TIME").unwrap_or_default();
+        parse_stamp(&format!("{date} {time}")).or_else(|| parse_stamp(date))
+    });
+    broadcast
+        .or_else(|| named("GUANO|TIMESTAMP").and_then(parse_stamp))
+        .or_else(|| fields.iter().find_map(|(_, value)| audiomoth(value)))
 }
 
 /// The time an AudioMoth writes into its comment: `Recorded at 21:30:00
@@ -560,10 +617,15 @@ fn added(_: &Path) -> Option<SystemTime> {
 }
 
 /// Every recording under `root`, with what the disk says of each, dotfiles
-/// and folders left out as the tree leaves them out. A folder reached
-/// twice, through a link, is gone through once.
-fn walk(root: &Path, cancel: &AtomicBool, walked: &AtomicUsize) -> Vec<(PathBuf, fs::Metadata)> {
-    let mut found = Vec::new();
+/// and folders left out as the tree leaves them out, and how many folders
+/// could not be read. A folder reached twice, through a link, is gone
+/// through once.
+fn walk(
+    root: &Path,
+    cancel: &AtomicBool,
+    walked: &AtomicUsize,
+) -> (Vec<(PathBuf, fs::Metadata)>, usize) {
+    let (mut found, mut shut) = (Vec::new(), 0);
     let mut folders = vec![root.to_owned()];
     let mut seen = HashSet::new();
     while let Some(dir) = folders.pop() {
@@ -574,6 +636,7 @@ fn walk(root: &Path, cancel: &AtomicBool, walked: &AtomicUsize) -> Vec<(PathBuf,
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
+            shut += 1;
             continue;
         };
         for entry in entries.flatten() {
@@ -596,12 +659,13 @@ fn walk(root: &Path, cancel: &AtomicBool, walked: &AtomicUsize) -> Vec<(PathBuf,
             }
         }
     }
-    found
+    (found, shut)
 }
 
 enum Update {
-    /// The walk is done, and found this many.
-    Listed(usize),
+    /// The walk is done, and found this many, and this many folders it
+    /// could not read.
+    Listed(usize, usize),
     Read(Arc<Entry>),
     Done,
 }
@@ -638,7 +702,7 @@ impl Found {
     pub fn matched_in(&self, words: &[String]) -> Vec<&str> {
         let has = |text: &str| words.iter().any(|w| text.contains(w.as_str()));
         let mut labels = Vec::new();
-        if has(&self.entry.name.to_lowercase()) {
+        if has(&folded(&self.entry.name)) {
             labels.push("Name");
         }
         if has(&self.folder_lower) {
@@ -656,7 +720,7 @@ impl Found {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         Self {
-            folder_lower: folder.to_lowercase(),
+            folder_lower: folded(&folder),
             folder,
             entry,
         }
@@ -725,6 +789,8 @@ pub struct Search {
     /// Every file read so far, under any root.
     known: HashMap<PathBuf, Arc<Entry>>,
     run: Option<Run>,
+    /// Folders under the root the last walk could not read.
+    shut: usize,
     /// Look through the root again the next time the search is used.
     stale: bool,
     /// Indices into `found` of those that match, and how many of `found`
@@ -744,6 +810,12 @@ impl Search {
     /// files saved, renamed or copied in since.
     pub fn refresh(&mut self) {
         self.stale = true;
+    }
+
+    /// Looks again as [`refresh`](Self::refresh) does, if there were folders
+    /// that could not be read.
+    pub fn try_shut(&mut self) {
+        self.stale |= self.shut > 0;
     }
 
     pub fn len(&self) -> usize {
@@ -785,6 +857,10 @@ impl Search {
     pub fn update(&mut self, root: Option<&Path>, ctx: &egui::Context) {
         let filter = self.parse();
         if filter != self.filter {
+            // A search begun afresh goes by what is on the disk now, unless
+            // a look is under way. What was read before shows meanwhile, and
+            // only files that changed are read.
+            self.stale |= !self.asks() && self.run.is_none();
             self.filter = filter;
             self.matched.clear();
             self.tried = 0;
@@ -793,6 +869,7 @@ impl Search {
         if self.root.as_deref() != root {
             self.root = root.map(Path::to_owned);
             self.run = None;
+            self.shut = 0;
             self.found.clear();
             self.matched.clear();
             self.tried = 0;
@@ -831,9 +908,9 @@ impl Search {
         let (root, ctx) = (root.to_owned(), ctx.clone());
         let (stop, count) = (Arc::clone(&cancel), Arc::clone(&walked));
         std::thread::spawn(move || {
-            let files = walk(&root, &stop, &count);
+            let (files, shut) = walk(&root, &stop, &count);
             // The receiver only goes when the run is dropped, which stops it.
-            if tx.send(Update::Listed(files.len())).is_err() {
+            if tx.send(Update::Listed(files.len(), shut)).is_err() {
                 return;
             }
             ctx.request_repaint();
@@ -841,9 +918,8 @@ impl Search {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let stamp = (disk.len(), disk.modified().ok());
                 let entry = match known.get(&path) {
-                    Some(entry) if entry.stamp == stamp => Arc::clone(entry),
+                    Some(entry) if entry.stamp == stamp(&disk) => Arc::clone(entry),
                     _ => Arc::new(read(&path, &disk)),
                 };
                 if tx.send(Update::Read(entry)).is_err() {
@@ -876,7 +952,10 @@ impl Search {
         let mut done = false;
         for update in run.rx.try_iter() {
             match update {
-                Update::Listed(n) => run.listed = Some(n),
+                Update::Listed(n, shut) => {
+                    run.listed = Some(n);
+                    self.shut = shut;
+                }
                 Update::Read(entry) => {
                     run.read += 1;
                     self.known.insert(entry.path.clone(), Arc::clone(&entry));
@@ -922,6 +1001,15 @@ impl Search {
 
     /// How far the reading has got, and how many match.
     pub fn status(&self) -> String {
+        let shut = match self.shut {
+            0 => return self.counts(),
+            1 => "1 folder".into(),
+            n => format!("{n} folders"),
+        };
+        format!("{}. {shut} could not be read", self.counts())
+    }
+
+    fn counts(&self) -> String {
         let matched = self.matched.len();
         match &self.run {
             Some(run) if run.fresh.is_none() => match run.listed {
@@ -1141,6 +1229,51 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_converted_from_wav_keeps_the_time_it_was_made() {
+        let recorded = |fields: &[(&str, &str)]| carried(fields.iter().copied()).map(|s| s.start);
+        let made = Some(at("2024-05-01 21:30:00"));
+        assert_eq!(
+            recorded(&[
+                ("TXXX:BWF_ORIGINATION_DATE", "2024-05-01"),
+                ("TXXX:BWF_ORIGINATION_TIME", "21:30:00"),
+            ]),
+            made
+        );
+        let guano = "----:com.apple.iTunes:GUANO|Timestamp";
+        assert_eq!(recorded(&[(guano, "2024-05-01T21:30:00+02:00")]), made);
+        let comment = "Recorded at 21:30:00 01/05/2024 (UTC+1) by AudioMoth 24F319045FB6F4C2";
+        assert_eq!(recorded(&[("COMMENT", comment)]), made);
+        assert_eq!(recorded(&[("COMMENT", "Heron colony at dusk")]), None);
+    }
+
+    #[test]
+    fn a_caf_is_found_by_what_its_info_chunk_says() {
+        let samples = [0i16; 480];
+        let mut file = b"caff\0\x01\0\0".to_vec();
+        let mut chunk = |id: &[u8; 4], body: &[u8]| {
+            file.extend(id);
+            file.extend((body.len() as u64).to_be_bytes());
+            file.extend(body);
+        };
+        let mut desc = 48_000f64.to_be_bytes().to_vec();
+        desc.extend(b"lpcm");
+        for n in [2u32, 2, 1, 1, 16] {
+            desc.extend(n.to_be_bytes());
+        }
+        chunk(b"desc", &desc);
+        chunk(b"info", b"\0\0\0\x01title\0Heron colony\0");
+        let mut data = vec![0; 4];
+        data.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        chunk(b"data", &data);
+        let path = std::env::temp_dir().join(format!("soundcheck-info-{}.caf", std::process::id()));
+        fs::write(&path, file).unwrap();
+        let entry = read(&path, &fs::metadata(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(entry.error, None);
+        assert!(entry.text.contains("heron colony"), "{}", entry.text);
+    }
+
+    #[test]
     fn lengths_read_in_seconds_minutes_and_hours() {
         assert_eq!(parse_length("90"), Some(90.0));
         assert_eq!(parse_length("1:30"), Some(90.0));
@@ -1160,6 +1293,8 @@ mod tests {
             ["heron", "dawn chorus", ".wav"]
         );
         assert!(words("   ").is_empty());
+        // A name macOS wrote keeps the accent apart from its letter.
+        assert_eq!(words("k\u{e4}o"), words("Ka\u{308}o"));
     }
 
     #[test]
@@ -1183,7 +1318,7 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .to_lowercase(),
-            stamp: (0, None),
+            stamp: (0, None, false),
             fields: vec![("Title (ID3v2.4)".into(), text.into())],
             text: format!("{name}\n{text}").to_lowercase(),
             seconds,
@@ -1266,6 +1401,62 @@ mod tests {
     }
 
     #[test]
+    fn a_search_begun_afresh_finds_what_was_copied_in_since_the_last() {
+        let root = std::env::temp_dir().join(format!("soundcheck-since-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("heron 1.wav"), b"").unwrap();
+        let ctx = egui::Context::default();
+        let mut search = Search::default();
+        let mut names = |query: &str| {
+            search.query = query.into();
+            search.update(Some(&root), &ctx);
+            while search.run.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                search.update(Some(&root), &ctx);
+            }
+            (0..search.len())
+                .filter_map(|i| search.result(i).map(|f| f.entry.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("heron"), ["heron 1.wav"]);
+        fs::rename(root.join("heron 1.wav"), root.join("heron 2.wav")).unwrap();
+        assert!(names("").is_empty());
+        assert_eq!(names("heron"), ["heron 2.wav"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_searched_is_said_and_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("soundcheck-kept-{}", std::process::id()));
+        let shut = root.join("Documents");
+        fs::create_dir_all(&shut).unwrap();
+        fs::write(shut.join("heron.wav"), b"").unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let ctx = egui::Context::default();
+        let mut search = Search {
+            query: "heron".into(),
+            ..Search::default()
+        };
+        let look = |search: &mut Search| {
+            search.update(Some(&root), &ctx);
+            while search.run.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                search.update(Some(&root), &ctx);
+            }
+            search.status()
+        };
+        let kept_out = look(&mut search);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+        search.try_shut();
+        let let_in = look(&mut search);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(kept_out, "No recordings match. 1 folder could not be read");
+        assert_eq!(let_in, "1 of 1 recordings, 1 not readable");
+    }
+
+    #[test]
     fn a_folder_is_read_for_its_recordings_their_tags_and_their_dates() {
         let root = std::env::temp_dir().join(format!("soundcheck-search-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1280,7 +1471,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("notes.txt"), b"not a recording").unwrap();
         let (cancel, walked) = (AtomicBool::new(false), AtomicUsize::new(0));
-        let mut files = walk(&root, &cancel, &walked);
+        let (mut files, _) = walk(&root, &cancel, &walked);
         files.sort_by(|a, b| a.0.cmp(&b.0));
         let names: Vec<PathBuf> = files
             .iter()

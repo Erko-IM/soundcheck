@@ -463,6 +463,19 @@ pub fn read(path: &Path) -> Option<Vec<Block>> {
     Some(blocks)
 }
 
+/// The tags of the FLAC file at `path` as [`read`] gives them, without its
+/// pictures, which are passed over unread: each can be megabytes.
+pub fn read_flac_text(path: &Path) -> Option<Vec<Block>> {
+    let mut file = File::open(path).ok()?;
+    let options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false);
+    let f = lofty::flac::FlacFile::read_from(&mut file, options).ok()?;
+    let mut blocks = vec![vorbis_block(f.vorbis_comments())];
+    blocks.extend(f.id3v2().map(|t| id3v2_block(Some(t))));
+    Some(blocks)
+}
+
 /// The ID3v2 tag in the `id3 ` chunk of the WAV file at `path`.
 pub fn wav_id3(path: &Path) -> Result<Option<Block>, String> {
     let tag = wav_id3v2(path)?;

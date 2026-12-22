@@ -34,7 +34,11 @@ use eframe::egui;
 static MEMORY: memory::Allocator = memory::Allocator;
 
 fn main() -> eframe::Result {
-    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // A path typed in a terminal goes by the folder the terminal is in, and
+    // the explorer needs the folders above it too.
+    let initial = std::env::args_os()
+        .nth(1)
+        .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
     let inbox = finder::Inbox::new();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

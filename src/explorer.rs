@@ -13,6 +13,7 @@ use eframe::egui::{
     self, Color32, Label, Pos2, Rect, RichText, Sense, Shape, Stroke, TextStyle, TextWrapMode,
     Vec2, WidgetInfo, WidgetText, WidgetType,
 };
+use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
 
 use crate::search::{Found, Search};
@@ -101,7 +102,7 @@ fn list(dir: &Path) -> Result<Listing, Unreadable> {
                 others += 1;
                 return None;
             }
-            Some((name.to_lowercase(), Entry { path, name, is_dir }))
+            Some((folded(&name), Entry { path, name, is_dir }))
         })
         .collect();
     listed.sort_by(|(a, ea), (b, eb)| {
@@ -195,6 +196,15 @@ impl Swipe {
         }
         swiped
     }
+}
+
+/// `text` for finding and sorting by: lowercase, and an accented letter as
+/// one character. macOS keeps the letters and their accents apart in the
+/// names it writes, where a keyboard types the two as one.
+pub(crate) fn folded(text: &str) -> String {
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&text.to_lowercase())
+        .into_owned()
 }
 
 /// Compares names the way file managers do: a run of digits by its value,
@@ -298,6 +308,9 @@ pub struct Explorer {
     root: Option<PathBuf>,
     /// Folders read so far; `None` while a read is under way.
     listings: HashMap<PathBuf, Option<Result<Listing, Unreadable>>>,
+    /// Folders to read again. Their rows show as last read until then, so
+    /// the list keeps its place.
+    stale: HashSet<PathBuf>,
     open: HashSet<PathBuf>,
     /// The file open, or the folder the arrow keys last moved to.
     pub selected: Option<PathBuf>,
@@ -331,6 +344,7 @@ impl Default for Explorer {
         Self {
             root: None,
             listings: HashMap::new(),
+            stale: HashSet::new(),
             open: HashSet::new(),
             selected: None,
             reveal: false,
@@ -364,7 +378,7 @@ impl Explorer {
 
     /// Reads `dir` again, to show a file renamed in it.
     pub fn forget(&mut self, dir: &Path) {
-        self.listings.remove(dir);
+        self.stale.insert(dir.to_owned());
         self.search.refresh();
     }
 
@@ -377,6 +391,12 @@ impl Explorer {
     pub fn reveal(&mut self, file: &Path) {
         if let Some(dir) = file.parent() {
             self.set_root(dir);
+            // A file put there since the folder was read is not in it yet.
+            let listed = matches!(self.listings.get(dir), Some(Some(Ok(l)))
+                if l.entries.iter().any(|e| e.path == file));
+            if !listed {
+                self.listings.remove(dir);
+            }
         }
         self.selected = Some(file.to_owned());
         self.reveal = true;
@@ -400,8 +420,8 @@ impl Explorer {
         }
     }
 
-    /// The rows as the tree shows them, and the folders among them not read
-    /// yet. With no root, `drives` are the rows.
+    /// The rows as the tree shows them, and the folders among them to read.
+    /// With no root, `drives` are the rows.
     fn listed<'a>(&'a self, drives: &'a [Entry]) -> (Vec<Row<'a>>, Vec<PathBuf>) {
         let (mut rows, mut unread) = (Vec::new(), Vec::new());
         match &self.root {
@@ -460,6 +480,9 @@ impl Explorer {
         rows: &mut Vec<Row<'a>>,
         unread: &mut Vec<PathBuf>,
     ) {
+        if self.stale.contains(dir) && self.listings.contains_key(dir) {
+            unread.push(dir.to_owned());
+        }
         let entries = match self.listings.get(dir) {
             Some(Some(Ok(listing))) if listing.entries.is_empty() => {
                 rows.push(Row::Nothing {
@@ -493,7 +516,8 @@ impl Explorer {
     }
 
     fn read(&mut self, dir: PathBuf, ctx: &egui::Context) {
-        self.listings.insert(dir.clone(), None);
+        self.stale.remove(&dir);
+        self.listings.entry(dir.clone()).or_insert(None);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let entries = list(&dir);
@@ -509,7 +533,7 @@ impl Explorer {
     pub fn ui(&mut self, ui: &mut egui::Ui, parts: Parts<'_>) -> Option<PathBuf> {
         for (dir, entries) in self.rx.try_iter() {
             // A folder closed while it was being read no longer wants it.
-            if let Some(slot @ None) = self.listings.get_mut(&dir) {
+            if let Some(slot) = self.listings.get_mut(&dir) {
                 *slot = Some(entries);
             }
         }
@@ -519,6 +543,7 @@ impl Explorer {
         if focused && !self.focused {
             self.listings
                 .retain(|_, listing| !matches!(listing, Some(Err(_))));
+            self.search.try_shut();
         }
         self.focused = focused;
         let Parts {
@@ -543,7 +568,7 @@ impl Explorer {
                 .on_hover_text("Reload, and look for the shortcuts again")
                 .clicked()
             {
-                self.listings.clear();
+                self.stale.extend(self.listings.keys().cloned());
                 self.search.refresh();
                 self.looked = None;
             }
@@ -1222,6 +1247,11 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_and_its_accent_apart_fold_to_the_one_typed() {
+        assert_eq!(folded("KA\u{308}O \u{d5}htul"), "k\u{e4}o \u{f5}htul");
+    }
+
+    #[test]
     fn numbers_sort_by_value() {
         let mut names = vec!["take 10", "take 9", "take 1", "b", "a2", "a10", "010", "9"];
         names.sort_by(|a, b| natural(a, b));
@@ -1272,6 +1302,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names, ["Day 9", "Day 10", "zoom0002.wav", "ZOOM0010.WAV"]);
         assert_eq!(listing.others, 1, "notes.txt, the dotfile hidden");
+    }
+
+    #[test]
+    fn a_file_put_in_the_folder_shown_is_listed_once_revealed() {
+        let dir = std::env::temp_dir().join(format!("soundcheck-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut explorer = Explorer::default();
+        explorer.set_root(&dir);
+        explorer.listings.insert(dir.clone(), Some(list(&dir)));
+        std::fs::write(dir.join("a.wav"), b"").unwrap();
+        explorer.reveal(&dir.join("a.wav"));
+        assert_eq!(
+            explorer.listed(&[]).1,
+            std::slice::from_ref(&dir),
+            "to be read again"
+        );
+        explorer.listings.insert(dir.clone(), Some(list(&dir)));
+        explorer.reveal(&dir.join("a.wav"));
+        assert!(explorer.listed(&[]).1.is_empty(), "it is there");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_read_again_keeps_the_list_where_it_was() {
+        let dir = std::env::temp_dir().join(format!("soundcheck-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..200 {
+            std::fs::write(dir.join(format!("take {i}.wav")), b"").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::default();
+        explorer.reveal(&dir.join("take 150.wav"));
+        // Frames until `name` is listed, and how far down the rows are then.
+        let scrolled = |explorer: &mut Explorer, name: &str| {
+            for _ in 0..1000 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 400.0))),
+                    ..egui::RawInput::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    explorer.ui(
+                        ui,
+                        Parts {
+                            shortcuts: None,
+                            search: false,
+                        },
+                    );
+                });
+                output.textures_delta.clear();
+                let (rows, _) = explorer.listed(&[]);
+                let listed = rows
+                    .iter()
+                    .any(|r| matches!(r, Row::Entry { entry, .. } if entry.name == name));
+                if listed {
+                    return explorer.scrolled.0;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("{name} never showed");
+        };
+        let before = scrolled(&mut explorer, "take 150.wav");
+        std::fs::rename(dir.join("take 150.wav"), dir.join("dawn.wav")).unwrap();
+        explorer.forget(&dir);
+        let after = scrolled(&mut explorer, "dawn.wav");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(before > 0.0);
+        assert_eq!(before, after);
     }
 
     #[cfg(unix)]

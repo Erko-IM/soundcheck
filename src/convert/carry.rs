@@ -1132,7 +1132,7 @@ fn read_symphonia(path: &Path, carried: &mut Carried) -> Result<(), String> {
 /// A Matroska SimpleTag's own name from the key symphonia gives it, which
 /// leads with the level the tag is for, as `ALBUM@TITLE`, and the parents
 /// of a nested tag, as `ALBUM@ORIGINAL/TITLE`.
-fn tag_name(key: &str) -> &str {
+pub fn tag_name(key: &str) -> &str {
     let key = key.rsplit('/').next().unwrap_or(key);
     match key.split_once('@') {
         Some((level, name))

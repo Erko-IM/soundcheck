@@ -24,13 +24,14 @@ use symphonia::core::codecs::audio::well_known::{
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as DecodeError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_FLAC;
+use symphonia::core::formats::well_known::{FORMAT_ID_CAF, FORMAT_ID_FLAC};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag};
 use symphonia::core::packet::Packet;
 use symphonia::core::units::Timestamp;
 
+use crate::convert;
 use crate::edit::Edits;
 use crate::flac;
 use crate::levels::Levels;
@@ -250,7 +251,7 @@ pub fn open(path: &Path) -> Result<Opened, String> {
                     usize::try_from(stream.samples).unwrap_or(0),
                 )
             });
-            let (info, tags) = match (Coded::open(path), flac) {
+            let (info, tags, format) = match (Coded::open(path), flac) {
                 (Ok(mut coded), flac) => (
                     flac.unwrap_or_else(|| {
                         info(
@@ -267,8 +268,9 @@ pub fn open(path: &Path) -> Result<Opened, String> {
                         .skip_to_latest()
                         .map(|r| r.media.tags.clone())
                         .unwrap_or_default(),
+                    coded.format.format_info().format,
                 ),
-                (Err(_), Some(flac)) => (flac, Vec::new()),
+                (Err(_), Some(flac)) => (flac, Vec::new(), FORMAT_ID_FLAC),
                 (Err(e), None) => return Err(e),
             };
             let text = |want: fn(&StandardTag) -> Option<&str>| {
@@ -288,11 +290,21 @@ pub fn open(path: &Path) -> Result<Opened, String> {
             let editable = tags::read(path);
             let mut details = Details::default();
             if editable.is_none() {
+                // symphonia passes over the chunk a CAF keeps its own in.
+                let caf = if format == FORMAT_ID_CAF {
+                    convert::caf_info(path).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 details.add(
                     "Tags",
                     tags.iter()
                         .filter(|t| !matches!(t.raw.value, RawValue::Binary(_) | RawValue::Flag))
-                        .map(|t| (t.raw.key.clone(), t.raw.value.to_string()))
+                        .map(|t| {
+                            let name = convert::tag_name(&t.raw.key).to_owned();
+                            (name, t.raw.value.to_string())
+                        })
+                        .chain(caf)
                         .collect(),
                 );
             }
@@ -306,6 +318,40 @@ pub fn open(path: &Path) -> Result<Opened, String> {
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// What a search goes by of the file at `path`: its header and metadata as
+/// [`open`] gives them, except that a FLAC's pictures are left unread. Every
+/// recording under a folder is read for a search, and pictures of megabytes
+/// each would take far longer to read than all the rest.
+pub fn glance(path: &Path) -> Result<Opened, String> {
+    let named_flac = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
+    let stream = named_flac
+        .then(|| flac::Stream::read(&File::open(path).ok()?).ok().flatten())
+        .flatten();
+    let (Some(stream), Some(blocks)) = (
+        stream,
+        named_flac.then(|| tags::read_flac_text(path)).flatten(),
+    ) else {
+        return open(path);
+    };
+    Ok(Opened {
+        info: Info {
+            container: "FLAC".into(),
+            sample_rate: stream.sample_rate,
+            channels: stream.channels as u16,
+            bits: Some(stream.bits as u16),
+            coding: Coding::Int(stream.bits as u16),
+            frames: usize::try_from(stream.samples).unwrap_or(0),
+            bytes: path.metadata().map_or(0, |m| m.len()),
+        },
+        meta: Meta::default(),
+        details: Details::default(),
+        source: Source::Coded(path.to_owned()),
+        edits: Some(Edits::from_tags(blocks)),
+    })
 }
 
 /// The whole of `path` read once: the header, the metadata, the levels
@@ -2029,6 +2075,19 @@ pub(crate) mod tests {
         coded.seek(5000).unwrap();
         assert!(coded.next().unwrap().is_some_and(|b| b.at <= 5000));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_glance_at_a_flac_says_what_opening_it_does() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tagged.flac");
+        let (glanced, opened) = (glance(&path).unwrap(), open(&path).unwrap());
+        assert_eq!(
+            file_rows(&path, &glanced.info),
+            file_rows(&path, &opened.info)
+        );
+        assert_eq!(glanced.info.coding, opened.info.coding);
+        let fields = |o: Opened| o.edits.unwrap().tags.into_iter().map(|b| b.fields);
+        assert!(fields(glanced).eq(fields(opened)));
     }
 
     #[test]

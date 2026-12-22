@@ -3420,6 +3420,7 @@ dependencies = [
  "colorous",
  "cpal",
  "eframe",
+ "icu_normalizer",
  "libc",
  "lofty",
  "mp3lame-encoder",
