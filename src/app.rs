@@ -5,14 +5,15 @@ use std::collections::HashSet;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, KeyboardShortcut, Label, Modifiers, Painter,
     PointerButton, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit,
     TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
+use rayon::ThreadPool;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Loaded};
@@ -148,6 +149,9 @@ struct Settings {
     shortcuts: Vec<Shortcut>,
     /// What the Convert view converts to, and from.
     convert: convert_ui::Setup,
+    /// Columns the spectrogram was last drawn with, so the first file, read
+    /// before the window shows, is read once for the width it opens at.
+    columns: usize,
 }
 
 /// How the areas picked on the spectrogram are drawn, as the window the
@@ -215,6 +219,7 @@ impl Default for Settings {
             pitch: 0.0,
             shortcuts: Vec::new(),
             convert: convert_ui::Setup::default(),
+            columns: spectrogram::DEFAULT_COLUMNS,
         }
     }
 }
@@ -250,6 +255,9 @@ impl Settings {
             .band_high
             .filter(|f| f.is_finite() && *f > 0.0)
             .map(|f| f.min(HIGHEST_HZ));
+        self.columns = self
+            .columns
+            .clamp(spectrogram::DEFAULT_COLUMNS, spectrogram::MAX_COLUMNS);
         let areas = &mut self.areas;
         areas.width = within(areas.width, AREA_WIDTH, 3.0);
         areas.fill = within(areas.fill, AREA_FILL, 0.18);
@@ -355,6 +363,29 @@ impl Running {
     }
 }
 
+/// Threads apart from the ones rayon shares, which start on work from outside
+/// only once they run out of their own: while they read the whole of a long
+/// file, that is seconds.
+type Apart = LazyLock<Option<ThreadPool>>;
+
+/// For colouring the spectrogram, which the window's next frame waits for.
+static COLOURING: Apart = LazyLock::new(threads);
+/// For analysing the part in view, so it never waits for the whole file.
+static IN_VIEW: Apart = LazyLock::new(threads);
+
+fn threads() -> Option<ThreadPool> {
+    rayon::ThreadPoolBuilder::new().build().ok()
+}
+
+/// Runs `work` on `apart`, or on the shared threads where the system gave no
+/// more.
+fn run_on<R: Send>(apart: &Apart, work: impl FnOnce() -> R + Send) -> R {
+    match &**apart {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 /// An analysis and its images, one per lane.
 struct Shown {
     analysis: Analysis,
@@ -393,14 +424,17 @@ impl Shown {
         self.look = Some((look, rows));
         let planes = self.analysis.planes.len();
         for plane in 0..planes {
-            let image = spectrogram::colorize(
-                &self.analysis,
-                plane,
-                sample_rate,
-                &look.view,
-                look.colormap.gradient(),
-                rows,
-            );
+            let analysis = &self.analysis;
+            let image = run_on(&COLOURING, || {
+                spectrogram::colorize(
+                    analysis,
+                    plane,
+                    sample_rate,
+                    &look.view,
+                    look.colormap.gradient(),
+                    rows,
+                )
+            });
             match self.textures.get_mut(plane) {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
                 None => self.textures.push(ctx.load_texture(
@@ -479,6 +513,8 @@ pub struct App {
     jobs: u64,
     /// The file the window is about: loading, loaded or failed to load.
     file: Option<PathBuf>,
+    /// When it was last written, as loaded or saved.
+    written: Option<SystemTime>,
     loading: Option<Running>,
     current: Option<Loaded>,
     error: Option<String>,
@@ -649,6 +685,7 @@ impl App {
             generation: 0,
             jobs: 0,
             file: None,
+            written: None,
             loading: None,
             current: None,
             error: None,
@@ -701,6 +738,7 @@ impl App {
             drawing: None,
         };
         app.converter.setup = app.settings.convert;
+        app.columns = app.settings.columns;
         if let Some(path) = initial.or_else(|| app.inbox.latest()) {
             app.open_external(&cc.egui_ctx, path);
         }
@@ -735,6 +773,12 @@ impl App {
 
     fn dirty(&self) -> bool {
         self.edits != self.saved
+    }
+
+    /// `path` is the file open or loading, and not written to since.
+    fn holds(&self, path: &Path) -> bool {
+        self.file.as_deref() == Some(path)
+            && (self.loading.is_some() || (self.current.is_some() && self.written == written(path)))
     }
 
     /// Opens `path`, once unsaved changes to the file open now are saved or
@@ -780,6 +824,8 @@ impl App {
         self.save_error = None;
         self.grab = None;
         self.marker_grab = None;
+        // What a text box can undo is what the file before held.
+        ctx.data_mut(|d| d.remove_by_type::<egui::text_edit::TextEditState>());
         self.exporting = None;
         self.exported = None;
         self.export_error = None;
@@ -1003,7 +1049,9 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let run = || audio::analyse(&source, &info, spec, range, columns, &cancel, &progress);
-            let result = match std::panic::catch_unwind(run) {
+            let result =
+                std::panic::catch_unwind(|| if whole { run() } else { run_on(&IN_VIEW, run) });
+            let result = match result {
                 Ok(Ok(Some(analysis))) => Ok(analysis),
                 Ok(Ok(None)) => return,
                 Ok(Err(e)) => Err(e),
@@ -1038,6 +1086,7 @@ impl App {
                             self.saved = loaded.edits.take();
                             self.edits = self.saved.clone();
                             self.current = Some(loaded);
+                            self.written = self.file.as_deref().and_then(written);
                             self.whole = Some(Shown::new(analysis));
                             // The settings changed while the file loaded.
                             if stale {
@@ -1210,6 +1259,7 @@ impl App {
                     .sections
                     .insert(0, ("File".into(), audio::file_rows(path, &current.info)));
                 current.source = opened.source;
+                self.written = written(path);
                 self.saved = opened.edits;
                 self.edits = self.saved.clone();
             }
@@ -1294,6 +1344,11 @@ impl App {
         {
             self.renaming = None;
             self.rename_error = None;
+            return;
+        }
+        // The save under way puts its file where this one is.
+        if self.saving.is_some() {
+            self.rename_error = Some("Not renamed while a save is under way.".into());
             return;
         }
         self.release();
@@ -1421,17 +1476,22 @@ impl App {
     }
 
     fn refresh_textures(&mut self, ctx: &egui::Context) {
-        if !self.settings.views.spectrogram {
-            return;
-        }
         let Some(rate) = self.current.as_ref().map(|c| c.info.sample_rate) else {
             return;
         };
         let (look, rows) = (self.look(), self.rows);
-        for (shown, name) in [(&mut self.whole, "whole"), (&mut self.detail, "detail")] {
-            if let Some(shown) = shown {
-                shown.refresh(ctx, look, rows, rate, name);
-            }
+        // The part in view is drawn over the whole file: where it covers all
+        // that shows, the whole file's images wait until they are seen again.
+        let targets = self.targets();
+        let hidden = self.detail.as_ref().is_some_and(|d| {
+            let (from, to) = (d.analysis.range.start as f64, d.analysis.range.end as f64);
+            d.analysis.targets == targets && from <= self.view.start && to >= self.view.end
+        });
+        if let Some(whole) = self.whole.as_mut().filter(|_| !hidden) {
+            whole.refresh(ctx, look, rows, rate, "whole");
+        }
+        if let Some(detail) = &mut self.detail {
+            detail.refresh(ctx, look, rows, rate, "detail");
         }
     }
 
@@ -1493,11 +1553,16 @@ impl App {
         self.set_view(self.view.start + frames, self.view_len());
     }
 
+    /// Frames in view once zoomed by `factor`, no fewer or more than can be:
+    /// a view placed for a length it cannot have would slide along instead.
+    fn zoomed_len(&self, factor: f64) -> f64 {
+        (self.view_len() * factor).clamp(self.shortest_view(), self.frames() as f64)
+    }
+
     /// Zooms by `factor` with `anchor` staying where it is on screen.
     fn zoom_at(&mut self, anchor: f64, factor: f64) {
-        let len = self.view_len();
-        let t = (anchor - self.view.start) / len;
-        let new = len * factor;
+        let t = (anchor - self.view.start) / self.view_len();
+        let new = self.zoomed_len(factor);
         self.set_view(anchor - t * new, new);
     }
 
@@ -1506,7 +1571,7 @@ impl App {
         let centre = self
             .cursor
             .map_or((self.view.start + self.view.end) / 2.0, |c| c as f64);
-        let new = self.view_len() * factor;
+        let new = self.zoomed_len(factor);
         self.set_view(centre - new / 2.0, new);
     }
 
@@ -2931,6 +2996,7 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         let lane = views::lanes(plot, self.targets().len())[0].height();
         self.fit_to(plot.width() * ppp, lane * ppp);
+        self.refresh_textures(ui.ctx());
         let Some(current) = &self.current else { return };
         let response = ui.interact(plot, ui.id().with("spectrogram"), Sense::click_and_drag());
         let painter = ui.painter_at(area);
@@ -3163,16 +3229,21 @@ impl App {
             {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 let last = frames.saturating_sub(m.length) as f64;
-                m.frame = (span.frame(pos.x) - offset).clamp(0.0, last) as usize;
+                // Taken past its start, it would leave the view before the
+                // pointer does.
+                let at = (span.frame(pos.x) - offset).max(span.start.ceil());
+                m.frame = at.min(last) as usize;
             }
             if response.clicked() {
                 go = Some(m.frame);
             }
-            if response.drag_stopped() {
-                self.marker_grab = None;
-                if let Some(edits) = &mut self.edits {
-                    edits.markers.sort_by_key(|m| (m.frame, m.id));
-                }
+        }
+        // Not left to the tab, which is not drawn once its marker is out of
+        // view, as it is when the view is moved meanwhile.
+        if self.marker_grab.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            self.marker_grab = None;
+            if let Some(edits) = &mut self.edits {
+                edits.markers.sort_by_key(|m| (m.frame, m.id));
             }
         }
         if let Some(frame) = go {
@@ -3790,7 +3861,13 @@ impl eframe::App for App {
             self.mark_control(Control::Explorer, explorer.response.rect.shrink(5.0));
         }
         if let Some(path) = clicked {
-            self.request_open(&ctx, path);
+            // The file open stays as it is, its view and selection too: a
+            // click on it may only be to pick the list for the keys.
+            if self.holds(&path) {
+                self.explorer.selected = Some(path);
+            } else {
+                self.request_open(&ctx, path);
+            }
         }
 
         egui::Panel::top("header").show(ui, |ui| self.header(ui));
@@ -3799,7 +3876,6 @@ impl eframe::App for App {
         if self.current.is_some() && views.meters {
             egui::Panel::bottom("meters").show(ui, |ui| self.meters_view(ui));
         }
-        self.refresh_textures(&ctx);
         let central = views.spectrogram || views.waveform;
         let side =
             views.spectrum || views.markers || views.metadata || views.rename || views.convert;
@@ -3848,8 +3924,13 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.settings.folder = self.explorer.root().map(Path::to_owned);
         self.settings.convert = self.converter.setup;
+        self.settings.columns = self.columns;
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
+}
+
+fn written(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// A frequency slider on a log scale, with the value typed in Hz or kHz.
@@ -3922,6 +4003,352 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    /// The window with no screen behind it, and a folder of its own for the
+    /// recordings it opens.
+    struct Headless {
+        app: App,
+        ctx: egui::Context,
+        folder: PathBuf,
+        started: Instant,
+        /// Pixels to a point.
+        ppp: f32,
+    }
+
+    impl Headless {
+        /// The window with the first of `files` open, each named and this
+        /// many seconds of a tone at 48 kHz.
+        fn open(folder: &str, files: &[(&str, usize)]) -> Self {
+            let name = format!("soundcheck-{}-{folder}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            for (name, seconds) in files {
+                let samples: Vec<i16> = (0..48_000 * seconds)
+                    .map(|i| (i % 48) as i16 * 100)
+                    .collect();
+                let bytes = crate::wav::tests::build(false, &[], &samples);
+                std::fs::write(folder.join(name), bytes).unwrap();
+            }
+            let ctx = egui::Context::default();
+            let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+            let app = App::new(&creation, Some(folder.join(files[0].0)), Inbox::new());
+            let mut window = Self {
+                app,
+                ctx,
+                folder,
+                started: Instant::now(),
+                ppp: 1.0,
+            };
+            window.settle();
+            window
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let mut input = egui::RawInput {
+                time: Some(self.started.elapsed().as_secs_f64()),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 880.0))),
+                max_texture_side: Some(8192),
+                events,
+                ..Default::default()
+            };
+            let root = input.viewports.entry(egui::ViewportId::ROOT);
+            root.or_default().native_pixels_per_point = Some(self.ppp);
+            let mut frame = eframe::Frame::_new_kittest();
+            let app = &mut self.app;
+            let mut output = self
+                .ctx
+                .run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            // No screen takes the images, which egui checks for.
+            output.textures_delta.clear();
+            output
+        }
+
+        /// Frames until nothing is under way.
+        fn settle(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                drop(self.frame(Vec::new()));
+                let app = &self.app;
+                let jobs = [&app.loading, &app.whole_job, &app.detail_job, &app.saving];
+                let due = [app.whole_due, app.detail_due];
+                if jobs.iter().all(|j| j.is_none()) && due.iter().all(|d| d.is_none()) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "still at it after a minute");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(self.frame(Vec::new()));
+        }
+
+        /// Where `text` is painted, the highest place first.
+        fn find(&mut self, text: &str) -> Vec<Rect> {
+            fn look(shape: &egui::Shape, text: &str, found: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        found.push(t.galley.rect.translate(t.pos.to_vec2()));
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| look(s, text, found)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            for clipped in self.frame(Vec::new()).shapes {
+                look(&clipped.shape, text, &mut found);
+            }
+            found.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            found
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            drop(self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]));
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            drop(self.frame(vec![egui::Event::PointerMoved(pos)]));
+            self.button(pos, true);
+            self.button(pos, false);
+            drop(self.frame(Vec::new()));
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            drop(self.frame(vec![egui::Event::ModifiersChanged(modifiers), event(true)]));
+            drop(self.frame(vec![
+                event(false),
+                egui::Event::ModifiersChanged(Modifiers::NONE),
+            ]));
+        }
+    }
+
+    impl Drop for Headless {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn a_file_opened_shows_its_spectrogram() {
+        let window = Headless::open("shows", &[("one.wav", 2)]);
+        assert_eq!(window.app.error, None);
+        assert_eq!(window.app.frames(), 96_000);
+        assert_eq!(window.app.whole.as_ref().unwrap().textures.len(), 1);
+    }
+
+    #[test]
+    fn neither_the_window_nor_the_part_in_view_waits_for_the_threads_reading_a_whole_file() {
+        let mut window = Headless::open("waits", &[("one.wav", 4)]);
+        // Every shared thread held, as by a long file, until let go below or
+        // for as long as it takes to be sure something waited for them.
+        let held = Arc::new((AtomicU32::new(0), AtomicBool::new(false)));
+        let holding = std::thread::spawn({
+            let held = Arc::clone(&held);
+            move || {
+                rayon::broadcast(|_| {
+                    held.0.fetch_add(1, Ordering::SeqCst);
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while !held.1.load(Ordering::SeqCst) {
+                        if Instant::now() > until {
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    true
+                })
+            }
+        });
+        while (held.0.load(Ordering::SeqCst) as usize) < rayon::current_num_threads() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        window.app.settings.brightness = 20.0;
+        drop(window.frame(Vec::new()));
+        window.app.set_view(48_000.0, 48_000.0);
+        window.settle();
+        assert_eq!(window.app.detail.as_ref().unwrap().textures.len(), 1);
+        held.1.store(true, Ordering::SeqCst);
+        let let_go = holding.join().unwrap();
+        assert!(let_go.into_iter().all(|in_time| in_time), "it waited");
+    }
+
+    #[test]
+    fn undoing_in_a_name_box_brings_back_no_other_markers_or_files_name() {
+        let mut window = Headless::open("undo", &[("one.wav", 1), ("two.wav", 1)]);
+        let named = |window: &mut Headless, names: &[&str]| {
+            let edits = window.app.edits.as_mut().unwrap();
+            edits.markers = names
+                .iter()
+                .zip(1..)
+                .map(|(name, id)| Marker {
+                    id,
+                    frame: id as usize * 1_000,
+                    length: 0,
+                    label: (*name).to_owned(),
+                    note: String::new(),
+                })
+                .collect();
+        };
+        // The name's box is in the side panel, right of its tab.
+        let type_into = |window: &mut Headless, name: &str, text: &str| {
+            let boxes = window.find(name).into_iter();
+            let at = boxes.max_by(|a, b| a.left().total_cmp(&b.left())).unwrap();
+            window.click(at.right_center());
+            assert!(window.ctx.egui_wants_keyboard_input());
+            if !text.is_empty() {
+                drop(window.frame(vec![egui::Event::Text(text.to_owned())]));
+                // The box keeps what it holds as a point to undo to once it
+                // has been left alone for a second.
+                std::thread::sleep(Duration::from_millis(1_100));
+                (0..3).for_each(|_| drop(window.frame(Vec::new())));
+            }
+        };
+        named(&mut window, &["heron", "wren"]);
+        type_into(&mut window, "heron", "s");
+        assert_eq!(window.app.markers()[0].label, "herons");
+        window.app.edits.as_mut().unwrap().markers.remove(0);
+        type_into(&mut window, "wren", "");
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(window.app.markers()[0].label, "wren");
+
+        named(&mut window, &["heron"]);
+        type_into(&mut window, "heron", "s");
+        let (ctx, two) = (window.ctx.clone(), window.folder.join("two.wav"));
+        window.app.open(&ctx, two);
+        window.settle();
+        named(&mut window, &["owl"]);
+        type_into(&mut window, "owl", "");
+        window.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(window.app.markers()[0].label, "owl");
+    }
+
+    #[test]
+    fn a_marker_dragged_to_the_edge_of_the_view_stays_in_it_and_is_let_go() {
+        let mut window = Headless::open("drag", &[("one.wav", 20)]);
+        let marker = |id, frame, label: &str| Marker {
+            id,
+            frame,
+            length: 0,
+            label: label.to_owned(),
+            note: String::new(),
+        };
+        window.app.edits.as_mut().unwrap().markers = vec![
+            marker(1, 420_000, "wren"),
+            marker(2, 480_000, "a heron, far off"),
+        ];
+        window.app.set_view(400_000.0, 200_000.0);
+        window.settle();
+        let tab = window.find("a heron, far off")[0];
+        let from = tab.right_center();
+        window.button(from, true);
+        let left = |by: f32| egui::Event::PointerMoved(from - Vec2::new(by, 0.0));
+        (1..=60).for_each(|i| drop(window.frame(vec![left(10.0 * i as f32)])));
+        let frames = |window: &Headless| -> Vec<(u32, usize)> {
+            let markers = window.app.markers().iter();
+            markers.map(|m| (m.id, m.frame)).collect()
+        };
+        assert_eq!(frames(&window), [(1, 420_000), (2, 400_000)]);
+        // Let go with the marker out of view, the drag ends all the same.
+        window.app.set_view(500_000.0, 200_000.0);
+        window.button(from, false);
+        assert!(window.app.marker_grab.is_none());
+        assert_eq!(frames(&window), [(2, 400_000), (1, 420_000)]);
+    }
+
+    #[test]
+    fn a_click_on_the_file_open_reads_it_again_only_once_it_was_written_to() {
+        let mut window = Headless::open("click", &[("one.wav", 4)]);
+        window.app.set_view(48_000.0, 48_000.0);
+        window.settle();
+        let (opened, view) = (window.app.generation, window.app.view.clone());
+        let row = window.find("one.wav");
+        let row = row.iter().min_by(|a, b| a.left().total_cmp(&b.left()));
+        let row = row.unwrap().center();
+        window.click(row);
+        window.settle();
+        assert_eq!(window.app.picked, Some(Control::Explorer));
+        assert_eq!((window.app.generation, &window.app.view), (opened, &view));
+        let file = std::fs::File::options()
+            .write(true)
+            .open(window.folder.join("one.wav"));
+        let later = SystemTime::now() + Duration::from_secs(5);
+        file.unwrap().set_modified(later).unwrap();
+        window.click(row);
+        window.settle();
+        assert_eq!(window.app.generation, opened + 1);
+    }
+
+    #[test]
+    fn a_wide_window_opened_again_reads_its_first_file_once() {
+        let mut window = Headless::open("wide", &[("one.wav", 20)]);
+        window.ppp = 3.0;
+        window.settle();
+        assert!(window.app.columns > spectrogram::DEFAULT_COLUMNS);
+        let mut storage = Memory::default();
+        eframe::App::save(&mut window.app, &mut storage);
+        let mut creation = eframe::CreationContext::_new_kittest(window.ctx.clone());
+        creation.storage = Some(&storage);
+        let first = Some(window.folder.join("one.wav"));
+        window.app = App::new(&creation, first, Inbox::new());
+        window.settle();
+        let whole = &window.app.whole.as_ref().unwrap().analysis;
+        assert_eq!((whole.columns, window.app.jobs), (window.app.columns, 0));
+    }
+
+    #[test]
+    fn the_whole_files_image_is_coloured_again_only_once_it_shows() {
+        let mut window = Headless::open("hidden", &[("one.wav", 4)]);
+        window.app.set_view(48_000.0, 48_000.0);
+        window.settle();
+        let coloured = |shown: &Option<Shown>| shown.as_ref().unwrap().look.unwrap().0;
+        window.app.settings.brightness = 20.0;
+        drop(window.frame(Vec::new()));
+        assert_eq!(coloured(&window.app.detail).view.brightness, 20.0);
+        assert_eq!(coloured(&window.app.whole).view.brightness, 0.0);
+        window.app.pan(24_000.0);
+        drop(window.frame(Vec::new()));
+        assert_eq!(coloured(&window.app.whole).view.brightness, 20.0);
+    }
+
+    #[test]
+    fn zooming_in_as_far_as_it_goes_and_on_keeps_the_place_zoomed_at() {
+        let mut window = Headless::open("zoom", &[("one.wav", 4)]);
+        let app = &mut window.app;
+        app.set_view(47_900.0, 400.0);
+        (0..20).for_each(|_| app.zoom_at(48_000.0, 0.8));
+        assert_eq!(app.view_len(), app.shortest_view());
+        let place = |app: &App| (48_000.0 - app.view.start) / app.view_len();
+        assert!((place(app) - 0.25).abs() < 1e-6, "{}", place(app));
+        app.cursor = Some(48_000);
+        (0..3).for_each(|_| app.zoom(0.5));
+        assert!((place(app) - 0.5).abs() < 1e-6, "{}", place(app));
+    }
+
+    #[test]
+    fn a_file_is_not_renamed_from_under_a_save() {
+        let mut window = Headless::open("rename", &[("one.wav", 1)]);
+        window.app.edits.as_mut().unwrap().bext[0] = "Dawn chorus".into();
+        let ctx = window.ctx.clone();
+        window.app.save(&ctx);
+        window.app.rename_to(&ctx, "two");
+        assert!(window.app.rename_error.is_some());
+        window.settle();
+        assert_eq!((&window.app.save_error, window.app.dirty()), (&None, false));
+        window.app.rename_to(&ctx, "two");
+        assert_eq!(window.app.file, Some(window.folder.join("two.wav")));
     }
 
     #[test]

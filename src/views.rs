@@ -1455,7 +1455,10 @@ pub fn marker_list(
                         if remove.on_hover_text("Remove").clicked() {
                             action = Some(MarkerAction::Remove(m.id));
                         }
+                        // By the marker rather than the row, so what the box
+                        // can undo stays with it as others come and go.
                         let edit = TextEdit::singleline(&mut m.label)
+                            .id(egui::Id::new(("marker name", m.id)))
                             .hint_text("name")
                             .desired_width(ui.available_width());
                         let edit = ui.add_enabled(!locked, edit);
