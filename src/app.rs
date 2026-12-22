@@ -59,6 +59,9 @@ fn rename_viewport() -> egui::ViewportId {
 /// How far past an end of the part in view a drag on the whole file's
 /// waveform takes that end.
 const GRIP: f32 = 6.0;
+/// How often the window redraws while playing, for the playhead, the meters
+/// and the spectrum to follow the sound.
+const FOLLOW: Duration = Duration::from_millis(33);
 /// How long the view must rest before the part in view is analysed again.
 const SETTLE: Duration = Duration::from_millis(150);
 /// How long the spectrogram says where an export went.
@@ -893,7 +896,12 @@ impl App {
                 Speed::new(
                     set.value()
                         .max(playback::slowest(rate))
-                        .min(playback::fastest(&c.source, rate, self.shaped())),
+                        .min(playback::fastest(
+                            &c.source,
+                            rate,
+                            c.info.channels,
+                            self.shaped(),
+                        )),
                 )
             }
             None => set,
@@ -1337,7 +1345,11 @@ impl App {
     /// `reacquire` to pick up again.
     fn release(&mut self) {
         self.released = Some(Released {
-            player: self.player.take().map(|p| (p.position(), p.is_playing())),
+            player: self.player.take().map(|player| {
+                let was = (player.position(), player.is_playing());
+                player.close();
+                was
+            }),
             whole: self.whole_job.take().is_some() || self.whole_due.take().is_some(),
             detail: self.detail_job.take().is_some() || self.detail_due.take().is_some(),
         });
@@ -1525,6 +1537,16 @@ impl App {
             Some(Err(e)) => self.error = Some(e),
             None => {}
         }
+        if !self.settings.views.spectrum {
+            return;
+        }
+        // Each redraw while playing finds the playhead further on and asks
+        // again, so one the moment each answer is in would have the window
+        // redraw as fast as the screen allows.
+        let soon = match &self.player {
+            Some(player) if player.is_playing() => FOLLOW,
+            _ => Duration::ZERO,
+        };
         let wanted = self.cursor.map(|frame| probe::Request {
             frame,
             fft: self.settings.fft,
@@ -1533,7 +1555,7 @@ impl App {
         if let Some(request) = wanted
             && wanted != self.asked
         {
-            probe.ask(request);
+            probe.ask(request, soon);
             self.asked = wanted;
         }
     }
@@ -1883,7 +1905,7 @@ impl App {
         if player.finished() {
             player.pause();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(FOLLOW);
         }
         let at = player.position();
         self.cursor = Some(at);

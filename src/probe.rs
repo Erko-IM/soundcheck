@@ -3,6 +3,7 @@
 //! and the window must never wait for that.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -24,7 +25,7 @@ pub struct Spectrum {
 
 #[derive(Default)]
 struct State {
-    wanted: Option<Request>,
+    wanted: Option<(Request, Duration)>,
     done: Option<Result<Spectrum, String>>,
     quit: bool,
 }
@@ -45,10 +46,11 @@ impl Probe {
         Self { shared }
     }
 
-    /// Replaces whatever was asked before and not yet started.
-    pub fn ask(&self, request: Request) {
+    /// Replaces whatever was asked before and not yet started. Once it is
+    /// answered, the window repaints within `soon`.
+    pub fn ask(&self, request: Request, soon: Duration) {
         let (state, wake) = &*self.shared;
-        state.lock().unwrap_or_else(PoisonError::into_inner).wanted = Some(request);
+        state.lock().unwrap_or_else(PoisonError::into_inner).wanted = Some((request, soon));
         wake.notify_one();
     }
 
@@ -78,14 +80,14 @@ fn work(source: &Source, channels: usize, frames: usize, shared: &Shared, ctx: &
     let mut reader = None;
     let mut samples = Vec::new();
     loop {
-        let request = {
+        let (request, soon) = {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if state.quit {
                     return;
                 }
-                if let Some(request) = state.wanted.take() {
-                    break request;
+                if let Some(wanted) = state.wanted.take() {
+                    break wanted;
                 }
                 state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
@@ -94,7 +96,7 @@ fn work(source: &Source, channels: usize, frames: usize, shared: &Shared, ctx: &
             Some(reader) => spectrum(reader, channels, frames, request, &mut samples),
             None => Reader::open(source, channels).and_then(|opened| {
                 spectrum(
-                    reader.insert(opened),
+                    reader.insert(opened.alone()),
                     channels,
                     frames,
                     request,
@@ -103,7 +105,7 @@ fn work(source: &Source, channels: usize, frames: usize, shared: &Shared, ctx: &
             }),
         };
         state.lock().unwrap_or_else(PoisonError::into_inner).done = Some(result);
-        ctx.request_repaint();
+        ctx.request_repaint_after(soon);
     }
 }
 
@@ -167,8 +169,8 @@ mod tests {
             fft: 2048,
             channels: Channels::All,
         };
-        probe.ask(ask(1_000));
-        probe.ask(ask(24_000));
+        probe.ask(ask(1_000), Duration::ZERO);
+        probe.ask(ask(24_000), Duration::ZERO);
         // The first request may be answered or skipped; the last one never
         // goes unanswered.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

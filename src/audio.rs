@@ -984,6 +984,7 @@ impl Reader {
                 kind: *kind,
                 channels,
                 bytes: Vec::new(),
+                alone: false,
             }),
             Source::Coded(path) => Origin::Coded(Box::new(Decoded {
                 frames: Frames::open(path)?,
@@ -1005,6 +1006,17 @@ impl Reader {
             origin,
             forward,
         })
+    }
+
+    /// Reads on the calling thread however much is asked for, rather than
+    /// sharing a long read out between rayon's threads: an analysis keeps
+    /// those busy until it is done, and the sound going out and the spectrum
+    /// at the cursor cannot wait for that.
+    pub fn alone(mut self) -> Self {
+        if let Origin::Pcm(pcm) = &mut self.origin {
+            pcm.alone = true;
+        }
+        self
     }
 
     /// Makes the next read seek, for a file whose decoder remembers more of
@@ -1050,6 +1062,8 @@ struct Pcm {
     kind: SampleKind,
     channels: usize,
     bytes: Vec<u8>,
+    /// Never shares a read out between threads: see [`Reader::alone`].
+    alone: bool,
 }
 
 impl Pcm {
@@ -1062,7 +1076,7 @@ impl Pcm {
         rest.fill(0.0);
         let start = self.data.start + (first * frame) as u64;
         let failed = |e: std::io::Error| format!("cannot read: {e}");
-        if available < PARALLEL_FRAMES {
+        if self.alone || available < PARALLEL_FRAMES {
             self.bytes.resize(available * frame, 0);
             self.file
                 .seek(SeekFrom::Start(start))
@@ -1739,6 +1753,39 @@ pub(crate) mod tests {
         assert_eq!(&tail[5..], [0.0; 5]);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(big[0], 10_000.0 / 32_768.0);
+    }
+
+    #[test]
+    fn a_reader_alone_does_not_wait_for_rayons_threads() {
+        let samples: Vec<i16> = (0..2 * PARALLEL_FRAMES).map(|i| i as i16).collect();
+        let path = temp_file("alone.wav", &wav::tests::build(false, &[], &samples));
+        let opened = open(&path).unwrap();
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        for _ in 0..rayon::current_num_threads() {
+            let busy = busy.clone();
+            rayon::spawn(move || {
+                while busy.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        }
+        let (done, read) = mpsc::channel();
+        let channels = usize::from(opened.info.channels);
+        std::thread::spawn(move || {
+            let mut reader = Reader::open(&opened.source, channels).unwrap().alone();
+            let mut out = vec![0.0; opened.info.frames * channels];
+            let _ = done.send(reader.read(0, &mut out).map(|got| (got, out)));
+        });
+        let read = read.recv_timeout(std::time::Duration::from_secs(10));
+        busy.store(false, Ordering::Relaxed);
+        std::fs::remove_file(&path).unwrap();
+        let (got, out) = read.expect("the read waited for a thread").unwrap();
+        assert_eq!(got * channels, samples.len());
+        assert!(
+            out.iter()
+                .zip(&samples)
+                .all(|(o, s)| *o == f32::from(*s) / 32_768.0)
+        );
     }
 
     #[test]

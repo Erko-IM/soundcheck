@@ -107,13 +107,16 @@ pub fn slowest(sample_rate: u32) -> f64 {
 /// The fastest `source` plays, `shaped` by regions or what is shown or
 /// not: any faster and reading and filtering it would fall behind the
 /// sound going out.
-pub fn fastest(source: &Source, sample_rate: u32, shaped: bool) -> f64 {
+pub fn fastest(source: &Source, sample_rate: u32, channels: u16, shaped: bool) -> f64 {
     // Frames a second the feeder keeps up with: plain samples read and
     // filter far faster than a codec decodes, and shaping them in a
-    // short-time transform is slower than either.
+    // short-time transform is slower than either. Reading and mixing down
+    // plain samples is most of the work with them, so past two channels it
+    // takes as much longer as there are more.
+    let pairs = f64::from(channels.max(2)) / 2.0;
     let budget = match (source, shaped) {
         (_, true) => 5e6,
-        (Source::Pcm { .. }, false) => 5e7,
+        (Source::Pcm { .. }, false) => 5e7 / pairs,
         (Source::Coded(_), false) => 1e7,
     };
     (budget / f64::from(sample_rate)).min(Speed::FASTEST)
@@ -393,7 +396,7 @@ impl Player {
                 // disk would stall.
                 let renderer = Reader::open(&source, channels).and_then(|reader| {
                     let input = Box::new(Stereo {
-                        reader,
+                        reader: reader.alone(),
                         channels,
                         scratch: Vec::new(),
                         mix,
@@ -563,14 +566,23 @@ impl Player {
         }
     }
 
+    /// Stops, and returns once the file is let go of, for a save or a rename
+    /// to replace or move it.
+    pub fn close(mut self) {
+        let _ = self.commands.send(Command::Quit);
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
+    }
+
     fn restart(&self, frame: usize) {
         let seek = self.seeks.get().wrapping_add(1);
         let looping = self.looping.borrow().clone();
         let frame = into_stretches(&looping, frame.min(self.frames));
         self.seeks.set(seek);
         self.target.set(frame);
-        // The feeder only stops on `Quit`, which only `Drop` sends, so this
-        // always reaches it.
+        // The feeder only stops on `Quit`, which only `Drop` and `close`
+        // send, so this always reaches it.
         let _ = self.commands.send(Command::Restart(Restart {
             frame,
             speed: self.speed.get(),
@@ -584,11 +596,10 @@ impl Player {
 }
 
 impl Drop for Player {
+    /// The feeder finishes the read it is on, then stops; the window does
+    /// not wait for it, as a slow disk can take seconds over one.
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Quit);
-        if let Some(feeder) = self.feeder.take() {
-            let _ = feeder.join();
-        }
     }
 }
 
@@ -1363,8 +1374,12 @@ impl Frames for Stereo {
         self.scratch.resize(out.len() * ch, 0.0);
         self.reader.read(first, &mut self.scratch)?;
         for (pair, frame) in out.iter_mut().zip(self.scratch.chunks_exact(ch)) {
+            // A float file can hold a sample that is no number. It plays as
+            // silence: a pitch shifted far down goes on from the phases it
+            // last gave out, so one let through could silence all the rest.
             *pair = frame
                 .iter()
+                .map(|s| if s.is_finite() { *s } else { 0.0 })
                 .zip(&self.mix)
                 .fold([0.0; 2], |[l, r], (s, g)| [l + s * g[0], r + s * g[1]]);
         }
@@ -1904,6 +1919,20 @@ mod tests {
     }
 
     #[test]
+    fn plain_samples_play_slower_at_the_top_the_more_channels_there_are() {
+        let plain = Source::Pcm {
+            path: "a.wav".into(),
+            data: 0..0,
+            kind: wav::SampleKind::I24,
+        };
+        let top = |source: &Source, channels| fastest(source, 192_000, channels, false);
+        assert_eq!(top(&plain, 1), top(&plain, 2));
+        assert_eq!(top(&plain, 8), top(&plain, 2) / 4.0);
+        let coded = Source::Coded("a.flac".into());
+        assert_eq!(top(&coded, 8), top(&coded, 2));
+    }
+
+    #[test]
     fn a_speed_between_the_presets_plays_at_its_pitch_and_length() {
         let samples = tone(1_000.0, 48_000, 2.0);
         let frames = samples.len();
@@ -2048,6 +2077,37 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         // Channels 1 and 3 share the left, 2 has the right to itself.
         assert_eq!(out[0], [-0.25, 0.5]);
+    }
+
+    #[test]
+    fn a_sample_that_is_no_number_does_not_silence_the_rest() {
+        // Over a rumble that three octaves down moves to the lowest bin.
+        let mut samples: Vec<f32> = tone(1_000.0, 48_000, 2.0)
+            .iter()
+            .zip(tone(60.0, 48_000, 2.0))
+            .map(|(call, rumble)| 0.4 * (call + rumble))
+            .collect();
+        (samples[10_000], samples[11_000]) = (f32::NAN, f32::INFINITY);
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let path = crate::audio::tests::temp_file("not-a-number.raw", &bytes);
+        let source = Source::Pcm {
+            path: path.clone(),
+            data: 0..bytes.len() as u64,
+            kind: wav::SampleKind::F32,
+        };
+        let input = Box::new(Stereo {
+            reader: Reader::open(&source, 1).unwrap(),
+            channels: 1,
+            scratch: Vec::new(),
+            mix: mix(&[false], false),
+        });
+        let frames = samples.len();
+        let shifted = Renderer::new(input, frames, 48_000, 48_000, Speed::NORMAL, -36.0, 0);
+        let out = render_left(shifted.unwrap(), usize::MAX);
+        std::fs::remove_file(&path).unwrap();
+        assert!(out.iter().all(|s| s.is_finite()));
+        let level = middle_rms(&out[48_000..]);
+        assert!(level > 0.2, "rms {level}");
     }
 
     #[test]
