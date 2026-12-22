@@ -282,7 +282,12 @@ pub enum Sample {
 pub struct Header {
     pub rate: u32,
     pub channels: usize,
+    /// How long it says it is, or 0 where it does not.
+    pub frames: usize,
     pub coding: Coding,
+    /// Whether its samples are wider than the floats they are read as hold:
+    /// only a WAV's whole numbers are read as they are stored.
+    pub rounded: bool,
     /// What it holds that some formats have no place for.
     pub pictures: usize,
     pub markers: usize,
@@ -297,7 +302,12 @@ pub fn header(path: &Path) -> Result<Header, String> {
     Ok(Header {
         rate: opened.info.sample_rate,
         channels: usize::from(opened.info.channels),
+        frames: opened.info.frames,
         coding: opened.info.coding,
+        rounded: matches!(
+            (&opened.source, opened.info.coding),
+            (Source::Coded(_), Coding::Int(25..))
+        ),
         pictures: carried.pictures.len(),
         markers: carried.markers.len(),
         marker_lengths: carried.markers.iter().any(|m| m.length > 0),
@@ -418,8 +428,21 @@ pub fn shape(header: &Header, target: &Target) -> Result<(Shape, Vec<String>), S
             None => changes.push(now),
             Some(_) => {}
         }
+        if header.rounded && matches!(sample, Sample::Int(25..)) {
+            changes.push("samples rounded to 24 bits of precision".into());
+        }
         sample
     };
+    if format == Format::Aiff {
+        let width = match sample {
+            Sample::Int(bits) => u128::from(bits / 8),
+            Sample::Float => 4,
+        };
+        let frames = header.frames as u128 * u128::from(rate) / u128::from(header.rate.max(1));
+        if frames * width * header.channels as u128 + 8 > u128::from(u32::MAX) {
+            return Err(pcm::AIFF_FULL.into());
+        }
+    }
     if header.coding == Coding::Lossy && format.lossy() {
         changes.push("encoded again from a lossy file".into());
     }
@@ -499,13 +522,20 @@ fn khz(rate: u32) -> String {
     }
 }
 
+/// `path` as `taken` of [`path_for`] keeps it: in lower case, as a Mac's
+/// disks, Windows and memory cards take names that differ only in case for
+/// one, and two files converting to it at once would write into each other.
+pub fn folded(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
 /// The path a conversion of `from` to `format` would take: the original's
 /// name with the new extension, numbered past any file already there, any
-/// in `taken`, and the original itself.
+/// in `taken`, which holds paths [`folded`], and the original itself.
 pub fn path_for(from: &Path, format: Format, taken: &HashSet<PathBuf>) -> PathBuf {
     let stem = from.file_stem().unwrap_or_default().to_string_lossy();
     let ext = format.extension();
-    let free = |p: &Path| p != from && !p.exists() && !taken.contains(p);
+    let free = |p: &Path| p != from && !p.exists() && !taken.contains(&folded(p));
     let first = from.with_file_name(format!("{stem}.{ext}"));
     if free(&first) {
         return first;
@@ -602,6 +632,11 @@ pub fn convert(
         )?;
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
+        }
+        // Reading the new file back says it holds what was read of the
+        // original, not that this was all of it.
+        if plan.replaces && written.lacking {
+            return Err("the original is damaged or cut short, and some of its audio cannot be read, so it stays as it was and nothing was made: pick Keep it to convert what there is".into());
         }
         verify(&temp, plan, target, &written, &carried, cancel, progress)?;
         keep_dates_and_finder_tags(&plan.from, &temp)?;
@@ -731,6 +766,14 @@ impl Input {
         })
     }
 
+    /// Frames read that were silence for want of any in the file.
+    fn missing(&self) -> usize {
+        match self {
+            Self::Pcm { .. } => 0,
+            Self::Decoded { reader, .. } => reader.missing(),
+        }
+    }
+
     /// The next piece, or `None` at the end. Floats go in `buffer`.
     fn next<'a>(&'a mut self, buffer: &'a mut Vec<f32>) -> Result<Option<Piece<'a>>, String> {
         match self {
@@ -838,6 +881,10 @@ struct Written {
     /// The samples as reading the new file back gives them, hashed: for a
     /// lossless format only.
     hash: Option<u64>,
+    /// Whether the original gave less audio than its header says it holds,
+    /// or silence in place of some: it is damaged, or cut short. Not told of
+    /// a lossy file, whose header can be a guess at its length.
+    lacking: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -910,6 +957,7 @@ fn write(
     Ok(Written {
         frames: feed.frames,
         hash: feed.hash.map(|h| h.0),
+        lacking: shape.from != Coding::Lossy && (input.missing() > 0 || read < opened.info.frames),
     })
 }
 

@@ -993,6 +993,7 @@ impl Reader {
                 from: 0,
                 ended: false,
                 afresh: false,
+                missing: 0,
             })),
         };
         let forward = match &origin {
@@ -1020,6 +1021,15 @@ impl Reader {
         match &self.origin {
             Origin::Pcm(_) => 0,
             Origin::Coded(decoded) => decoded.from,
+        }
+    }
+
+    /// How many of the frames read were silence in place of audio the file
+    /// had none of there, as where a damaged part of it does not decode.
+    pub fn missing(&self) -> usize {
+        match &self.origin {
+            Origin::Pcm(_) => 0,
+            Origin::Coded(decoded) => decoded.missing,
         }
     }
 
@@ -1121,6 +1131,8 @@ struct Decoded {
     ended: bool,
     /// The next read seeks, however near it is: see [`Reader::afresh`].
     afresh: bool,
+    /// Frames of silence given where the file had none to decode.
+    missing: usize,
 }
 
 impl Decoded {
@@ -1186,6 +1198,7 @@ impl Decoded {
             // After a seek the first packet usually starts before `from`.
             let skip = self.from.saturating_sub(block.at);
             let silence = block.at.saturating_sub(self.from).min(max_gap);
+            self.missing += silence;
             let mut sink = Sink {
                 first,
                 out: &mut *out,

@@ -31,7 +31,8 @@ const BATCH: usize = 64;
 /// audio.
 const PADDING: usize = 8192;
 
-/// A file's bits, first bit first.
+/// A file's bits, first bit first. Up to 31 of the last wait in `held`:
+/// [`Self::align`] puts them all in `bytes`.
 pub(super) struct Bits {
     pub bytes: Vec<u8>,
     held: u64,
@@ -54,11 +55,11 @@ impl Bits {
         }
         self.held = (self.held << n) | (value & ((1u64 << n) - 1));
         self.count += n;
-        while self.count >= 8 {
-            self.count -= 8;
-            self.bytes.push((self.held >> self.count) as u8);
+        if self.count >= 32 {
+            self.count -= 32;
+            let whole = (self.held >> self.count) as u32;
+            self.bytes.extend_from_slice(&whole.to_be_bytes());
         }
-        self.held &= (1u64 << self.count) - 1;
     }
 
     pub fn zeros(&mut self, mut n: u64) {
@@ -70,14 +71,28 @@ impl Bits {
     }
 
     fn rice(&mut self, u: u32, k: u32) {
-        self.zeros(u64::from(u >> k));
+        let zeros = u >> k;
+        if zeros + 1 + k <= 32 {
+            let low = u64::from(u) & ((1u64 << k) - 1);
+            self.put((1u64 << k) | low, zeros + 1 + k);
+            return;
+        }
+        self.zeros(u64::from(zeros));
         self.put(1, 1);
         self.put(u64::from(u), k);
     }
 
+    /// Whole bytes put so far.
+    pub fn whole(&self) -> usize {
+        self.bytes.len() + self.count as usize / 8
+    }
+
+    /// Fills the last byte up with zeros, and puts all there is in `bytes`.
     pub fn align(&mut self) {
-        if self.count > 0 {
-            self.put(0, 8 - self.count);
+        self.put(0, (8 - self.count % 8) % 8);
+        while self.count > 0 {
+            self.count -= 8;
+            self.bytes.push((self.held >> self.count) as u8);
         }
     }
 }
@@ -87,69 +102,70 @@ fn zigzag(r: i32) -> u32 {
 }
 
 /// How a residual is Rice-coded: the partition order, and each partition's
-/// parameter, or `None` for one written raw at `raw` bits.
+/// parameter.
 struct Rice {
     order: u32,
-    params: Vec<Option<u32>>,
-    raw: u32,
+    params: Vec<u32>,
     bits: u64,
     wide: bool,
 }
 
 /// The cheapest Rice coding of the residual `u` (zig-zagged) of a block
 /// `n` long predicted from `warmup` samples.
+///
+/// What a partition costs with a parameter follows from the sum of its
+/// values shifted by it, and a partition's sum is that of its halves: so
+/// the values are gone over once for each parameter some partition may
+/// take, in the finest partitions, and every coarser order adds those up.
 fn rice(u: &[u32], n: usize, warmup: usize) -> Rice {
-    let mut best: Option<Rice> = None;
     let most = (0..=8u32)
         .take_while(|&p| n.is_multiple_of(1 << p) && (n >> p) > warmup)
         .last()
         .unwrap_or(0);
+    // The sums of every order, one after another: order `p`'s from
+    // `(1 << p) - 1` on.
+    let sums = |k: u32| -> Vec<u64> {
+        let (finest, size) = (1usize << most, n >> most);
+        let mut sums = vec![0u64; 2 * finest - 1];
+        let (first, rest) = u.split_at(size - warmup);
+        for (sum, part) in sums[finest - 1..]
+            .iter_mut()
+            .zip(std::iter::once(first).chain(rest.chunks_exact(size)))
+        {
+            *sum = part.iter().map(|&v| u64::from(v >> k)).sum();
+        }
+        for i in (0..finest - 1).rev() {
+            sums[i] = sums[2 * i + 1] + sums[2 * i + 2];
+        }
+        sums
+    };
+    let length = |order: u32, p: usize| (n >> order) - if p == 0 { warmup } else { 0 };
+    let mut shifted: [Option<Vec<u64>>; 31] = [const { None }; 31];
+    let whole = sums(0);
+    let mut best: Option<Rice> = None;
     for order in 0..=most {
         let parts = 1usize << order;
-        let size = n >> order;
         let mut params = Vec::with_capacity(parts);
         let mut bits = 0u64;
         let mut wide = false;
-        let mut raw = 0;
-        let mut from = 0;
         for p in 0..parts {
-            let len = if p == 0 { size - warmup } else { size };
-            let part = &u[from..from + len];
-            from += len;
-            let sum: u64 = part.iter().map(|&v| u64::from(v)).sum();
-            let mean = if len == 0 { 0 } else { sum / len as u64 };
-            let guess = if mean == 0 {
-                0
-            } else {
-                63 - mean.leading_zeros()
-            };
-            let cost = |k: u32| -> u64 {
-                len as u64 * u64::from(k + 1) + part.iter().map(|&v| u64::from(v >> k)).sum::<u64>()
-            };
+            let (at, len) = (parts - 1 + p, length(order, p) as u64);
+            let guess = whole[at].checked_div(len).unwrap_or(0).max(1).ilog2();
             let (k, k_bits) = [guess.saturating_sub(1), guess, guess + 1]
                 .into_iter()
                 .filter(|&k| k <= 30)
-                .map(|k| (k, cost(k)))
-                .min_by_key(|&(_, b)| b)
-                .unwrap_or((30, cost(30)));
-            // Written raw at as many bits as the widest value takes.
-            let widest = part
-                .iter()
-                .map(|&v| {
-                    let signed = ((v >> 1) as i32) ^ -((v & 1) as i32);
-                    33 - signed.leading_zeros().min(signed.leading_ones()).min(32)
+                .map(|k| {
+                    let sums = match k {
+                        0 => &whole,
+                        k => shifted[k as usize].get_or_insert_with(|| sums(k)),
+                    };
+                    (k, len * u64::from(k + 1) + sums[at])
                 })
-                .max()
-                .unwrap_or(0);
-            if len > 0 && (len as u64 * u64::from(widest) + 5) < k_bits {
-                params.push(None);
-                raw = raw.max(widest);
-                bits += 5 + len as u64 * u64::from(widest);
-            } else {
-                wide |= k > 14;
-                params.push(Some(k));
-                bits += k_bits;
-            }
+                .min_by_key(|&(_, b)| b)
+                .expect("a mean of 32 bits leaves 30 to try");
+            wide |= k > 14;
+            params.push(k);
+            bits += k_bits;
         }
         let header = parts as u64 * if wide { 5 } else { 4 };
         bits += header + 6;
@@ -157,7 +173,6 @@ fn rice(u: &[u32], n: usize, warmup: usize) -> Rice {
             best = Some(Rice {
                 order,
                 params,
-                raw,
                 bits,
                 wide,
             });
@@ -171,27 +186,13 @@ fn write_residual(out: &mut Bits, rice: &Rice, u: &[u32], n: usize, warmup: usiz
     out.put(u64::from(rice.order), 4);
     let size = n >> rice.order;
     let mut from = 0;
-    for (p, param) in rice.params.iter().enumerate() {
+    for (p, k) in rice.params.iter().enumerate() {
         let len = if p == 0 { size - warmup } else { size };
         let part = &u[from..from + len];
         from += len;
-        let escape = if rice.wide { 31 } else { 15 };
-        let width = if rice.wide { 5 } else { 4 };
-        match param {
-            Some(k) => {
-                out.put(u64::from(*k), width);
-                for &v in part {
-                    out.rice(v, *k);
-                }
-            }
-            None => {
-                out.put(escape, width);
-                out.put(u64::from(rice.raw), 5);
-                for &v in part {
-                    let signed = ((v >> 1) as i32) ^ -((v & 1) as i32);
-                    out.put(signed as u32 as u64, rice.raw);
-                }
-            }
+        out.put(u64::from(*k), if rice.wide { 5 } else { 4 });
+        for &v in part {
+            out.rice(v, *k);
         }
     }
 }
@@ -208,75 +209,100 @@ enum Predict {
     },
 }
 
-/// The residual of a fixed predictor of `order`, or `None` where one does
+/// The residual of a fixed predictor of `order`, or false where one does
 /// not fit 32 bits, as FLAC asks of a residual.
 fn fixed_residual(s: &[i32], order: usize, out: &mut Vec<u32>) -> bool {
-    out.clear();
-    for i in order..s.len() {
-        let x = |k: usize| i64::from(s[i - k]);
-        let predicted = match order {
-            0 => 0,
-            1 => x(1),
-            2 => 2 * x(1) - x(2),
-            3 => 3 * x(1) - 3 * x(2) + x(3),
-            _ => 4 * x(1) - 6 * x(2) + 4 * x(3) - x(4),
-        };
-        let r = i64::from(s[i]) - predicted;
-        let Ok(r) = i32::try_from(r) else {
-            return false;
-        };
-        if r == i32::MIN {
-            return false;
-        }
-        out.push(zigzag(r));
+    match order {
+        0 => residual_of::<0>(s, &[], 0, out),
+        1 => residual_of(s, &[1], 0, out),
+        2 => residual_of(s, &[2, -1], 0, out),
+        3 => residual_of(s, &[3, -3, 1], 0, out),
+        _ => residual_of(s, &[4, -6, 4, -1], 0, out),
     }
-    true
 }
 
+/// As [`fixed_residual`], of a linear predictor. Each order gets a loop of
+/// its own, which the compiler unrolls.
 fn lpc_residual(s: &[i32], coefs: &[i32], shift: u32, out: &mut Vec<u32>) -> bool {
-    out.clear();
-    let order = coefs.len();
-    for i in order..s.len() {
-        let sum: i64 = coefs
-            .iter()
-            .zip(s[i - order..i].iter().rev())
-            .map(|(&c, &x)| i64::from(c) * i64::from(x))
-            .sum();
-        let r = i64::from(s[i]) - (sum >> shift);
-        let Ok(r) = i32::try_from(r) else {
-            return false;
+    macro_rules! orders {
+        ($($n:literal)*) => {
+            match coefs.len() {
+                $($n => residual_of::<$n>(s, coefs.try_into().expect("order"), shift, out),)*
+                _ => unreachable!("an order past the most this encoder tries"),
+            }
         };
-        if r == i32::MIN {
-            return false;
-        }
-        out.push(zigzag(r));
     }
-    true
+    orders!(1 2 3 4 5 6 7 8 9 10 11 12)
+}
+
+fn residual_of<const N: usize>(
+    s: &[i32],
+    coefs: &[i32; N],
+    shift: u32,
+    out: &mut Vec<u32>,
+) -> bool {
+    out.clear();
+    // Oldest first, as the samples come.
+    let coefs: [i64; N] = std::array::from_fn(|j| i64::from(coefs[N - 1 - j]));
+    let mut fits = true;
+    out.extend((N..s.len()).map(|i| {
+        let past: &[i32; N] = s[i - N..i].try_into().expect("order");
+        let mut sum = 0i64;
+        for j in 0..N {
+            sum += coefs[j] * i64::from(past[j]);
+        }
+        let r = i64::from(s[i]) - (sum >> shift);
+        fits &= r > i64::from(i32::MIN) && r <= i64::from(i32::MAX);
+        zigzag(r as i32)
+    }));
+    fits
+}
+
+/// The Tukey window libFLAC puts a block of `n` under.
+fn window(n: usize) -> Vec<f64> {
+    let taper = (n / 4).max(1);
+    let ramp = |i: usize| 0.5 - 0.5 * (std::f64::consts::PI * i as f64 / taper as f64).cos();
+    (0..n)
+        .map(|i| match i {
+            i if i < taper => ramp(i),
+            i if i >= n - taper => ramp(n - 1 - i),
+            _ => 1.0,
+        })
+        .collect()
+}
+
+/// The autocorrelation of `x` at lags of 0 to `N - 1`, all lags side by
+/// side, so a sample's products are added up a few at a time.
+fn autocorrelation<const N: usize>(x: &[f64]) -> Vec<f64> {
+    let mut auto = [0.0; N];
+    for i in 0..x.len().min(N - 1) {
+        for lag in 0..=i {
+            auto[lag] += x[i] * x[i - lag];
+        }
+    }
+    for past in x.windows(N) {
+        let past: &[f64; N] = past.try_into().expect("as long as asked");
+        for lag in 0..N {
+            auto[lag] += past[N - 1] * past[N - 1 - lag];
+        }
+    }
+    auto.to_vec()
 }
 
 /// Linear prediction coefficients of each order up to `most`, from the
-/// block's autocorrelation under a Tukey window, as libFLAC works them
-/// out; with the error each leaves.
-fn lpc_orders(s: &[i32], most: usize) -> Vec<(Vec<f64>, f64)> {
-    let n = s.len();
-    let taper = (n / 4).max(1);
-    let window = |i: usize| -> f64 {
-        if i < taper {
-            0.5 - 0.5 * (std::f64::consts::PI * i as f64 / taper as f64).cos()
-        } else if i >= n - taper {
-            0.5 - 0.5 * (std::f64::consts::PI * (n - 1 - i) as f64 / taper as f64).cos()
-        } else {
-            1.0
-        }
-    };
+/// block's autocorrelation under the [`window`] of its length, as libFLAC
+/// works them out; with the error each leaves.
+fn lpc_orders(s: &[i32], most: usize, window: &[f64]) -> Vec<(Vec<f64>, f64)> {
     let x: Vec<f64> = s
         .iter()
-        .enumerate()
-        .map(|(i, &v)| f64::from(v) * window(i))
+        .zip(window)
+        .map(|(&v, w)| f64::from(v) * w)
         .collect();
-    let auto: Vec<f64> = (0..=most)
-        .map(|lag| x[lag..].iter().zip(&x).map(|(a, b)| a * b).sum())
-        .collect();
+    let auto = match most {
+        8 => autocorrelation::<9>(&x),
+        12 => autocorrelation::<13>(&x),
+        _ => unreachable!("the encoder tries 8 or 12"),
+    };
     let mut orders = Vec::new();
     if auto[0] == 0.0 {
         return orders;
@@ -358,7 +384,7 @@ fn quantize(coefs: &[f64], precision: u32) -> Option<(Vec<i32>, u32)> {
 }
 
 /// Writes the cheapest subframe for `s`, samples `bits` wide.
-fn subframe(s: &[i32], bits: u32, most_lpc: usize, out: &mut Bits) {
+fn subframe(s: &[i32], bits: u32, most_lpc: usize, window: &[f64], out: &mut Bits) {
     let n = s.len();
     let all = s.iter().fold(0, |a, &x| a | x);
     let wasted = if all == 0 {
@@ -396,7 +422,7 @@ fn subframe(s: &[i32], bits: u32, most_lpc: usize, out: &mut Bits) {
         }
         if n > most_lpc + 1 {
             let p = precision(width, n);
-            let orders = lpc_orders(s, most_lpc);
+            let orders = lpc_orders(s, most_lpc, window);
             // The order whose error and coefficients together cost least,
             // by libFLAC's estimate, and its neighbours.
             let estimate = |(i, (_, error)): (usize, &(Vec<f64>, f64))| {
@@ -530,6 +556,8 @@ pub struct FrameEncoder {
     bits: u32,
     rate: u32,
     most_lpc: usize,
+    /// The window of a whole block, which all but the last are.
+    window: Vec<f64>,
     pending: Vec<i32>,
     next: u64,
     md5: Md5,
@@ -561,6 +589,7 @@ impl FrameEncoder {
             bits,
             rate: spec.rate,
             most_lpc: if spec.rate > 48_000 { 12 } else { 8 },
+            window: window(BLOCK),
             pending: Vec::new(),
             next: 0,
             md5: Md5::new(),
@@ -706,14 +735,23 @@ impl FrameEncoder {
         if let Some((value, width)) = rate_extra {
             out.put(value, width);
         }
+        out.align();
         let crc = crc8(&out.bytes);
         out.put(u64::from(crc), 8);
+        let short: Vec<f64>;
+        let window = if n == BLOCK {
+            &self.window
+        } else {
+            short = window(n);
+            &short
+        };
         for (samples, width) in chans.iter().zip(&widths) {
-            subframe(samples, *width, self.most_lpc, &mut out);
+            subframe(samples, *width, self.most_lpc, window, &mut out);
         }
         out.align();
         let crc = crc16(&out.bytes);
         out.put(u64::from(crc), 16);
+        out.align();
         out.bytes
     }
 
@@ -740,6 +778,7 @@ impl FrameEncoder {
         b.put(u64::from(self.bits - 1), 5);
         b.put(self.samples >> 32, 4);
         b.put(self.samples & 0xFFFF_FFFF, 32);
+        b.align();
         let mut info = [0; 34];
         info[..18].copy_from_slice(&b.bytes);
         info[18..].copy_from_slice(&self.md5_digest());

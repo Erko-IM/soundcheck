@@ -214,6 +214,8 @@ impl Encode for Wav {
     }
 }
 
+pub const AIFF_FULL: &str = "AIFF holds at most 4 GB of audio; WAV, CAF or FLAC take more";
+
 /// An AIFF, or for floats an AIFF-C, its metadata ahead of the audio so
 /// that only sizes are left to fill in.
 pub struct Aiff {
@@ -339,8 +341,7 @@ impl Encode for Aiff {
             ..
         } = *self;
         let frame_bytes = u64::from(bits_of(&spec).div_ceil(8)) * spec.channels as u64;
-        let too_big = || "AIFF holds at most 4 GB of audio; WAV, CAF or FLAC take more".to_owned();
-        let ssnd = u32::try_from(data + 8).map_err(|_| too_big())?;
+        let ssnd = u32::try_from(data + 8).map_err(|_| AIFF_FULL)?;
         (|| -> io::Result<()> {
             if data % 2 == 1 {
                 out.write_all(&[0])?;

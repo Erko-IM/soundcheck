@@ -231,7 +231,7 @@ impl Encoder {
             + 16
             + chans.len() * (16 + 16 * COEFS)
             + n * chans.len() * shift as usize
-            + 8 * coded.bytes.len()
+            + 8 * coded.whole()
             + 8;
         let plain = 16 + if partial { 32 } else { 0 } + n * chans.len() * self.bits as usize;
         out.put(if pair { CPE } else { SCE }, 3);

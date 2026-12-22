@@ -370,7 +370,7 @@ impl Converter {
                     } else {
                         convert::path_for(&e.path, target.format, &taken)
                     };
-                    taken.insert(to.clone());
+                    taken.insert(convert::folded(&to));
                     Ok(Plan {
                         from: e.path.clone(),
                         to,

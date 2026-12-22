@@ -614,6 +614,22 @@ fn a_rate_is_said_before_converting_and_one_a_format_lacks_is_brought_to_its_nea
     assert!(why.contains("pick a lower rate"), "{why}");
     let (planned, _) = shape(&header(705_600), &to(Format::Flac, Rate::Hz(384_000))).unwrap();
     assert_eq!(planned.rate, 384_000);
+    // 4.5 GB of audio is told before any of it is written.
+    let long = Header {
+        frames: 750_000_000,
+        ..header(96_000)
+    };
+    let why = shape(&long, &to(Format::Aiff, Rate::AsFile)).unwrap_err();
+    assert!(why.contains("at most 4 GB"), "{why}");
+    assert!(shape(&long, &to(Format::Aiff, Rate::Hz(48_000))).is_ok());
+    assert!(shape(&long, &to(Format::Wav, Rate::AsFile)).is_ok());
+    let wide = Header {
+        coding: Coding::Int(32),
+        rounded: true,
+        ..header(48_000)
+    };
+    let (_, changes) = shape(&wide, &to(Format::Wav, Rate::AsFile)).unwrap();
+    assert_eq!(changes, ["samples rounded to 24 bits of precision"]);
     let (planned, changes) = shape(&header(48_000), &to(Format::Wav, Rate::Hz(48_000))).unwrap();
     assert!(!planned.needs_peak() && changes.is_empty(), "{changes:?}");
 }
@@ -662,6 +678,85 @@ fn widths_and_channel_counts_come_back_exactly() {
 }
 
 #[test]
+fn thirty_two_bits_at_their_loudest_beside_silence_convert() {
+    // Half of each FLAC block silent, half jumping from one end of the
+    // scale to the other, which no prediction helps with.
+    let mut noise = 0x1234_5678u32;
+    let s: Vec<f64> = (0..48_000)
+        .map(|i| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            match (i % 4096 < 2048, noise & 1) {
+                (true, _) => 0.0,
+                (false, 0) => 0.9999,
+                (false, _) => -0.9999,
+            }
+        })
+        .collect();
+    let from = temp_file(
+        "loudest.wav",
+        &wav_file(48_000, 1, Kind::Int(32), &s, &[], &[]),
+    );
+    for format in [Format::Flac, Format::Mka] {
+        let to = run(&from, &target(format));
+        assert!(frames(&to).0 == frames(&from).0, "{format:?}");
+        fs::remove_file(&to).unwrap();
+    }
+    fs::remove_file(&from).unwrap();
+}
+
+#[test]
+fn an_original_that_does_not_give_all_its_audio_is_not_replaced() {
+    let wav = temp_file(
+        "lacking.wav",
+        &wav_file(
+            48_000,
+            2,
+            Kind::Int(16),
+            &samples(96_000, 2, 48_000, 0.5),
+            &[],
+            &[],
+        ),
+    );
+    let flac = run(&wav, &target(Format::Flac));
+    let whole = fs::read(&flac).unwrap();
+    let half = whole.len() / 2;
+    let mut hurt = whole.clone();
+    hurt[half..half + 9_000].fill(0);
+    let never = AtomicBool::new(false);
+    for (name, bytes, lacking) in [
+        ("lacking-cut.flac", &whole[..half], true),
+        ("lacking-hurt.flac", &hurt[..], true),
+        ("lacking-whole.flac", &whole[..], false),
+    ] {
+        let from = temp_file(name, bytes);
+        let to = target(Format::Aiff);
+        let keeping = plan(&from, &to);
+        let replacing = Plan {
+            replaces: true,
+            ..keeping.clone()
+        };
+        let done = convert(&replacing, &to, None, &never, &AtomicU32::new(0));
+        assert_eq!(done.is_err(), lacking, "{name}: {done:?}");
+        assert_eq!(from.exists(), lacking, "{name}");
+        assert_eq!(replacing.to.exists(), !lacking, "{name}");
+        if lacking {
+            // What there is of it still converts beside it.
+            convert(&keeping, &to, None, &never, &AtomicU32::new(0)).unwrap();
+            fs::remove_file(&from).unwrap();
+        } else {
+            let bin = std::env::temp_dir().join(format!("soundcheck-trash-{}", std::process::id()));
+            fs::remove_file(bin.join(from.file_name().unwrap())).unwrap();
+        }
+        fs::remove_file(&replacing.to).unwrap();
+    }
+    for p in [&wav, &flac] {
+        fs::remove_file(p).unwrap();
+    }
+}
+
+#[test]
 fn a_new_name_never_takes_another_file_s() {
     let from = temp_file("naming.wav", b"x");
     let first = path_for(&from, Format::Flac, &HashSet::new());
@@ -672,12 +767,19 @@ fn a_new_name_never_takes_another_file_s() {
     fs::write(&first, b"taken").unwrap();
     let second = path_for(&from, Format::Flac, &HashSet::new());
     assert!(second.to_string_lossy().ends_with(" 2.flac"), "{second:?}");
-    let taken: HashSet<PathBuf> = [second.clone()].into();
+    let taken: HashSet<PathBuf> = [folded(&second)].into();
     assert!(
         path_for(&from, Format::Flac, &taken)
             .to_string_lossy()
             .ends_with(" 3.flac")
     );
+    // Nor one that differs only in case, which is the same file on most disks.
+    let (lower, upper) = (
+        from.with_file_name("take.wav"),
+        from.with_file_name("TAKE.aiff"),
+    );
+    let taken = [folded(&path_for(&lower, Format::Caf, &HashSet::new()))].into();
+    assert!(path_for(&upper, Format::Caf, &taken).ends_with("TAKE 2.caf"));
     // A WAV converted to WAV never becomes the original.
     assert_ne!(path_for(&from, Format::Wav, &HashSet::new()), from);
     let temp = temp_file("placing.tmp", b"new");

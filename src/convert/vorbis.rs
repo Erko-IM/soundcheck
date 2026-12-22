@@ -119,7 +119,13 @@ impl Encode for Writer {
             .set_vendor(written.vorbis_comments().vendor().to_owned());
         self.tags
             .save_to_path(&self.path, WriteOptions::default())
-            .map_err(|e| format!("its tags cannot be written: {e}"))
+            .map_err(|e| format!("its tags cannot be written: {e}"))?;
+        // On the disk for certain, as the original may go to the Trash next.
+        File::options()
+            .write(true)
+            .open(&self.path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("cannot write the new file: {e}"))
     }
 }
 
