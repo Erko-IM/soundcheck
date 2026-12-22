@@ -191,13 +191,52 @@ pub fn open(path: &Path) -> Result<Opened, String> {
             })
         }
         Err(wav::Error::NotWav) => {
-            let mut coded = Coded::open(path)?;
-            let tags = coded
-                .format
-                .metadata()
-                .skip_to_latest()
-                .map(|r| r.media.tags.clone())
-                .unwrap_or_default();
+            let info = |sample_rate, channels, bits, coding, frames| Info {
+                container: path
+                    .extension()
+                    .map_or("audio".into(), |e| e.to_string_lossy().to_uppercase()),
+                sample_rate,
+                channels,
+                bits,
+                coding,
+                frames,
+                bytes,
+            };
+            // A FLAC file is read by a decoder of our own, which takes some
+            // that symphonia refuses: those only go without the tags lofty
+            // cannot read.
+            let flac = flac::Reader::open(path).ok().flatten().map(|reader| {
+                let stream = reader.stream();
+                let bits = stream.bits as u16;
+                info(
+                    stream.sample_rate,
+                    stream.channels as u16,
+                    Some(bits),
+                    Coding::Int(bits),
+                    usize::try_from(stream.samples).unwrap_or(0),
+                )
+            });
+            let (info, tags) = match (Coded::open(path), flac) {
+                (Ok(mut coded), flac) => (
+                    flac.unwrap_or_else(|| {
+                        info(
+                            coded.sample_rate,
+                            coded.channels,
+                            coded.bits,
+                            coded.coding(),
+                            coded.frames_hint,
+                        )
+                    }),
+                    coded
+                        .format
+                        .metadata()
+                        .skip_to_latest()
+                        .map(|r| r.media.tags.clone())
+                        .unwrap_or_default(),
+                ),
+                (Err(_), Some(flac)) => (flac, Vec::new()),
+                (Err(e), None) => return Err(e),
+            };
             let text = |want: fn(&StandardTag) -> Option<&str>| {
                 tags.iter()
                     .filter_map(move |t| t.std.as_ref().and_then(want))
@@ -224,17 +263,7 @@ pub fn open(path: &Path) -> Result<Opened, String> {
                 );
             }
             Ok(Opened {
-                info: Info {
-                    container: path
-                        .extension()
-                        .map_or("audio".into(), |e| e.to_string_lossy().to_uppercase()),
-                    sample_rate: coded.sample_rate,
-                    channels: coded.channels,
-                    bits: coded.bits,
-                    coding: coded.coding(),
-                    frames: coded.frames_hint,
-                    bytes,
-                },
+                info,
                 meta,
                 details,
                 source: Source::Coded(path.to_owned()),
@@ -264,11 +293,11 @@ pub fn load(
     } = open(path)?;
     let channels = usize::from(info.channels);
     let mut levels = Levels::new(info.sample_rate, channels);
-    // With the header's length taken on trust, the spectrogram and the
-    // levels come from the one reading of the file. Compressed headers can
-    // be missing or wrong about the length: then the levels are made up to
-    // where the file ends, and the spectrogram is laid out again for it.
-    let planned = info.frames;
+    // With the length known, the spectrogram and the levels come from the
+    // one reading of the file. Where a look at its end cannot tell it, the
+    // levels are made up to where the file ends, and the spectrogram is laid
+    // out again for it.
+    let planned = length(&source, channels, info.frames);
     let mut trusted = None;
     if planned > 0 {
         let whole = 0..planned;
@@ -296,18 +325,13 @@ pub fn load(
                 meter.measure(&part, last);
                 end
             }
-            None if runs_past(&source, channels, planned)? => {
-                let from = planned / levels.block * levels.block;
-                levels.cut(from);
-                measure(&source, channels, from, &mut levels, cancel)?
-            }
             None => {
                 trusted = Some(study.analysis);
                 planned
             }
         };
     } else {
-        info.frames = measure(&source, channels, 0, &mut levels, cancel)?;
+        info.frames = measure(&source, channels, &mut levels, cancel)?;
     }
     if info.frames == 0 {
         return Err("the file holds no audio".into());
@@ -637,28 +661,47 @@ struct Stretch<'a> {
     stats: &'a mut [[f32; 2]],
 }
 
-/// Whether the file holds audio from frame `frames` on.
-fn runs_past(source: &Source, channels: usize, frames: usize) -> Result<bool, String> {
-    let mut frame = vec![0.0; channels];
-    Ok(Reader::open(source, channels)?.read(frames, &mut frame)? > 0)
+/// Frames past where a compressed file's header says it ends that are looked
+/// at for more: an AAC file's last packet often holds a little the header
+/// does not count.
+const PAST_END: usize = 1 << 14;
+
+/// How many frames the file has, going by its end and by the `said` of its
+/// header, or 0 if that cannot tell. A file cut short may have fewer.
+fn length(source: &Source, channels: usize, said: usize) -> usize {
+    let Source::Coded(path) = source else {
+        return said;
+    };
+    if let Ok(Some(mut reader)) = flac::Reader::open(path)
+        && let Ok(Some(found)) = reader.length()
+    {
+        return usize::try_from(found).unwrap_or(usize::MAX);
+    }
+    if said == 0 {
+        return 0;
+    }
+    let mut past = vec![0.0; PAST_END * channels];
+    let more = Reader::open(source, channels)
+        .and_then(|mut reader| reader.read(said, &mut past))
+        .unwrap_or(0);
+    if more < PAST_END { said + more } else { 0 }
 }
 
-/// Reads the file from `from`, a block boundary, to its end for the levels,
-/// and says where it ends: for a file whose header does not know its length.
+/// Reads the whole file for the levels, and says where it ends: for a file
+/// whose header does not know its length.
 fn measure(
     source: &Source,
     channels: usize,
-    from: usize,
     levels: &mut Levels,
     cancel: &AtomicBool,
 ) -> Result<usize, String> {
     // Whole blocks of levels per read, so no block straddles two.
     let piece = (piece_frames(source, channels) / levels.block).max(1) * levels.block;
-    let mut at = from;
+    let mut at = 0;
     let read = pieces(
         source,
         channels,
-        from..usize::MAX,
+        0..usize::MAX,
         usize::MAX,
         piece,
         cancel,
@@ -1675,6 +1718,22 @@ pub(crate) mod tests {
         assert!(zoom(&coded).planes == zoom(&pcm).planes);
         std::fs::remove_file(&aiff).unwrap();
         std::fs::remove_file(&wav).unwrap();
+    }
+
+    #[test]
+    fn a_header_a_little_short_of_the_end_is_put_right_and_one_far_off_is_not_trusted() {
+        let samples = vec![100i16; 3 * PAST_END];
+        let path = temp_file("length.aiff", &aiff(&samples, 48_000));
+        let source = Source::Coded(path.clone());
+        for (said, found) in [
+            (samples.len(), samples.len()),
+            (samples.len() - 500, samples.len()),
+            (100, 0),
+            (0, 0),
+        ] {
+            assert_eq!(length(&source, 1, said), found, "said {said}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

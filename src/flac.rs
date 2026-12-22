@@ -20,8 +20,10 @@ pub struct Stream {
     pub bits: u32,
     /// Samples in each channel, or 0 where the encoder did not know.
     pub samples: u64,
-    min_block: u32,
     max_block: u32,
+    /// Samples in each channel every frame but the last holds, where frames
+    /// are numbered rather than say which sample they start at.
+    fixed: u32,
     /// The largest frame in bytes, or 0 where the encoder did not know.
     max_frame: u32,
     /// From the first frame to the end of the file.
@@ -72,9 +74,11 @@ impl Stream {
         }
         let Some(body) = info else { return Ok(None) };
         let packed = u64::from_be_bytes(body[10..18].try_into().expect("eight bytes"));
-        let stream = Self {
-            min_block: u32::from(u16::from_be_bytes([body[0], body[1]])),
-            max_block: u32::from(u16::from_be_bytes([body[2], body[3]])),
+        let min_block = u32::from(u16::from_be_bytes([body[0], body[1]]));
+        let max_block = u32::from(u16::from_be_bytes([body[2], body[3]]));
+        let mut stream = Self {
+            max_block,
+            fixed: max_block,
             max_frame: u32::from_be_bytes([0, body[7], body[8], body[9]]),
             sample_rate: (packed >> 44) as u32,
             channels: ((packed >> 41) & 7) as usize + 1,
@@ -84,9 +88,23 @@ impl Stream {
         };
         let usable = stream.sample_rate > 0
             && (4..=32).contains(&stream.bits)
-            && stream.max_block >= 16
-            && stream.min_block <= stream.max_block;
-        Ok(usable.then_some(stream))
+            && max_block >= 16
+            && min_block <= max_block;
+        if !usable {
+            return Ok(None);
+        }
+        // Sizes that differ leave open which one the frames have: some
+        // encoders count the last frame, which may be shorter, as the
+        // smallest. The first frame settles it.
+        if min_block != max_block {
+            let mut bytes = [0; HEADER];
+            if read_exact_at(file, &mut bytes, at)?
+                && let Some(first) = header(&stream, &bytes)
+            {
+                stream.fixed = first.block as u32;
+            }
+        }
+        Ok(Some(stream))
     }
 }
 
@@ -115,6 +133,9 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(buf, offset)
 }
+
+/// Bytes a frame's header takes at most.
+const HEADER: usize = 16;
 
 /// How a frame's channels are coded: each on its own, or a pair as one of
 /// them and their difference.
@@ -235,10 +256,8 @@ fn header(stream: &Stream, bytes: &[u8]) -> Option<Header> {
     }
     let first = if by_sample {
         number
-    } else if stream.min_block == stream.max_block {
-        number * u64::from(stream.min_block)
     } else {
-        number * u64::from(block)
+        number * u64::from(stream.fixed)
     };
     Some(Header {
         first,
@@ -1247,6 +1266,13 @@ mod fold {
 /// Bytes read from the file at a time.
 const CHUNK: usize = 1 << 20;
 
+/// Bytes at the end of a file looked through for its last frame, at most:
+/// taggers put covers and lyrics after the audio.
+const TAIL: u64 = 1 << 22;
+
+/// Places a file is looked at for whether its frames count up all the way.
+const PLACES: u64 = 8;
+
 /// A FLAC file read frame by frame from any position.
 pub struct Reader {
     file: File,
@@ -1380,6 +1406,46 @@ impl Reader {
         }
         self.restart(lo);
         Ok(())
+    }
+
+    /// Samples in each channel up to the end of the last whole frame, found
+    /// from the end of the file: the header may not know how many there are,
+    /// and a file cut short has fewer than it says. `None` if no frame is
+    /// near the end, or if frames do not count up to it through the file, as
+    /// in two files put together. The next frame read is the first.
+    pub fn length(&mut self) -> io::Result<Option<u64>> {
+        let frames = self.stream.frames.clone();
+        let mut back = 2 * self.frame_room() as u64;
+        let mut length = None;
+        loop {
+            let from = frames.end.saturating_sub(back).max(frames.start);
+            if let Some((at, ..)) = self.frame_at(from, frames.end)? {
+                self.restart(at);
+                let channels = self.stream.channels;
+                while let Some((first, samples)) = self.next()? {
+                    length = Some(first + (samples.len() / channels) as u64);
+                }
+            }
+            if length.is_some() || from == frames.start || back >= TAIL {
+                break;
+            }
+            back = (4 * back).min(TAIL);
+        }
+        if length.is_some_and(|length| length != self.stream.samples) {
+            let mut before = 0;
+            for place in 0..PLACES {
+                let from = frames.start + (frames.end - frames.start) * place / PLACES;
+                if let Some((_, first, _)) = self.frame_at(from, frames.end)? {
+                    if first < before || Some(first) >= length {
+                        length = None;
+                        break;
+                    }
+                    before = first;
+                }
+            }
+        }
+        self.restart(frames.start);
+        Ok(length)
     }
 
     /// The first whole frame starting from byte `from` on and before `to`:
@@ -2138,6 +2204,61 @@ mod tests {
             );
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn the_length_is_found_from_the_end_of_the_file_whatever_its_header_says() {
+        let (frames, _) = many(300);
+        let whole = file(CD, 1, (1152, 1152), &frames);
+        let mut wrong = whole.clone();
+        // The low 32 bits of the header's count of samples.
+        wrong[8 + 14..8 + 18].copy_from_slice(&7u32.to_be_bytes());
+        let mut cut = whole.clone();
+        cut.truncate(whole.len() - 40);
+        let mut tagged = whole.clone();
+        tagged.resize(whole.len() + (1 << 20), 0);
+        let mut glued = whole.clone();
+        glued.extend(frames[..90].concat());
+        for (name, bytes, count) in [
+            ("unknown", &whole, Some(300)),
+            ("wrong", &wrong, Some(300)),
+            ("cut", &cut, Some(299)),
+            ("tagged", &tagged, Some(300)),
+            ("glued", &glued, None),
+        ] {
+            let path = temp_file(&format!("length-{name}.flac"), bytes);
+            let mut reader = Reader::open(&path).unwrap().unwrap();
+            let length = count.map(|count| count * 1152);
+            assert_eq!(reader.length().unwrap(), length, "{name}");
+            let first = reader.next().unwrap().unwrap().0;
+            assert_eq!(first, 0, "{name} is read from the top after");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn numbered_frames_lie_by_the_first_ones_size_where_the_last_is_shorter() {
+        let (mut frames, _) = many(20);
+        frames.push(frame(
+            CD,
+            20,
+            Layout::Apart(1),
+            &[tone(300, 16, 1, 0)],
+            &[coding(Kind::Fixed(1))],
+        ));
+        // The smallest frame the header names is the last.
+        let path = temp_file("last-shorter.flac", &file(CD, 1, (300, 1152), &frames));
+        let mut reader = Reader::open(&path).unwrap().unwrap();
+        assert_eq!(reader.length().unwrap(), Some(20 * 1152 + 300));
+        let mut last = 0;
+        while let Some((first, _)) = reader.next().unwrap() {
+            last = first;
+        }
+        assert_eq!(last, 20 * 1152);
+        let info = crate::audio::open(&path).unwrap().info;
+        assert_eq!((info.sample_rate, info.channels), (44_100, 1));
+        assert_eq!(info.bits, Some(16));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

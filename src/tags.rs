@@ -6,6 +6,7 @@
 //! as it was, and so does every text field left alone.
 
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use lofty::TextEncoding;
@@ -382,15 +383,33 @@ pub(crate) fn fourcc_key(code: &[u8; 4]) -> String {
     code.iter().map(|&b| char::from(b)).collect()
 }
 
-/// The tags of a file other than WAV, or `None` for a kind of file lofty
-/// does not read, whose tags then show only as read.
-pub fn read(path: &Path) -> Option<Vec<Block>> {
-    let file_type = Probe::open(path)
+/// What kind of file lofty takes the one at `path` for. It takes any that
+/// has what looks like an MPEG frame near its start for an MP3, and would put
+/// an ID3 tag in front of it: a file that starts as a container only
+/// symphonia reads, such as Ogg with FLAC in it, is none of lofty's.
+fn file_type(path: &Path) -> Option<FileType> {
+    let found = Probe::open(path)
         .ok()?
         .guess_file_type()
         .ok()?
         .file_type()?;
-    let mut file = File::open(path).ok()?;
+    if matches!(found, FileType::Mpeg | FileType::Aac) {
+        let mut start = [0; 4];
+        File::open(path).ok()?.read_exact(&mut start).ok()?;
+        let matroska = *b"\x1A\x45\xDF\xA3";
+        if [*b"OggS", matroska, *b"caff"].contains(&start) {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// The tags of a file other than WAV, or `None` for a kind of file lofty
+/// does not read, whose tags then show only as read.
+pub fn read(path: &Path) -> Option<Vec<Block>> {
+    let file_type = file_type(path)?;
+    // lofty looks for a frame a byte at a time.
+    let mut file = BufReader::new(File::open(path).ok()?);
     let options = ParseOptions::new().read_properties(false);
     let blocks = match file_type {
         FileType::Mpeg => {
@@ -474,11 +493,7 @@ pub fn wav_id3_bytes(path: &Path, saved: &Block, edited: &Block) -> Result<Vec<u
 /// Writes each block of `changed`, as read and as edited, into the file at
 /// `path`, which must still hold what was read.
 pub fn write(path: &Path, changed: &[(Block, Block)]) -> Result<(), String> {
-    let file_type = Probe::open(path)
-        .and_then(|p| p.guess_file_type().map_err(Into::into))
-        .ok()
-        .and_then(|p| p.file_type())
-        .ok_or("lofty cannot tell what kind of file it is")?;
+    let file_type = file_type(path).ok_or("lofty cannot tell what kind of file it is")?;
     let failed = |e: lofty::error::FileParseError| format!("its tags cannot be read: {e}");
     let written = |e: lofty::error::FileEncodingError| format!("its tags cannot be written: {e}");
     let options = || ParseOptions::new().read_properties(false);
@@ -1096,6 +1111,28 @@ pub fn guano_text(block: &Block) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::tests::temp_file;
+
+    #[test]
+    fn a_container_with_what_looks_like_an_mpeg_frame_in_it_is_no_mp3() {
+        for (name, start) in [
+            ("flac.oga", &b"OggS"[..]),
+            ("tags.mka", b"\x1A\x45\xDF\xA3"),
+            ("tags.caf", b"caff"),
+        ] {
+            let mut bytes = start.to_vec();
+            bytes.extend([0; 60]);
+            bytes.extend([0xFF, 0xFB, 0x90, 0x64]);
+            bytes.extend([0; 2000]);
+            let path = temp_file(name, &bytes);
+            assert!(read(&path).is_none(), "{name}");
+            let title = Block::new(Kind::Id3v2, vec![("TIT2".into(), "a".into())], Vec::new());
+            let none = Block::new(Kind::Id3v2, Vec::new(), Vec::new());
+            assert!(write(&path, &[(none, title)]).is_err(), "{name}");
+            assert!(std::fs::read(&path).unwrap() == bytes, "{name}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 
     #[test]
     fn guano_reads_back_as_it_is_written_and_keeps_its_version() {
