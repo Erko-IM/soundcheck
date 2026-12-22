@@ -19,6 +19,11 @@ targets = [
 # as egui's ttf-parser, it's for the crate taking it in to replace.
 yanked = "deny"
 unmaintained = "workspace"
+# chrono: nobody keeps it up, and nothing in it is known to be unsafe. It
+# reads and writes the dates that rename and search go by.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, with no known fault" },
+]
 
 [licenses]
 # What GPL-3.0 takes in: LAME's LGPL, symphonia's MPL, the fonts egui draws
