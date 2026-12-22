@@ -143,6 +143,40 @@ pub struct Loaded {
     pub edits: Option<Edits>,
 }
 
+/// What a load hands on before it is done, for the window to show the file
+/// while the rest of it is read.
+pub enum Part {
+    /// The file opened, its levels yet to come, and its spectrogram silent.
+    Opened(Box<(Loaded, Analysis)>),
+    /// Some of the spectrogram.
+    Filled(Filled),
+}
+
+/// A stretch of a spectrogram's columns, worked out.
+pub struct Filled {
+    columns: Range<usize>,
+    planes: Vec<Vec<f32>>,
+    envelope: Vec<Vec<[f32; 2]>>,
+}
+
+impl Filled {
+    /// Puts the stretch where it goes in `analysis`, laid out as the load's.
+    pub fn put(&self, analysis: &mut Analysis) {
+        let bins = analysis.bins;
+        for (plane, mine) in analysis.planes.iter_mut().zip(&self.planes) {
+            plane[self.columns.start * bins..self.columns.end * bins].copy_from_slice(mine);
+        }
+        for (envelope, mine) in analysis.envelope.iter_mut().zip(&self.envelope) {
+            for (to, from) in envelope[self.columns.clone()].iter_mut().zip(mine) {
+                // None of its samples where the file ended before them.
+                if from[0] <= from[1] {
+                    *to = *from;
+                }
+            }
+        }
+    }
+}
+
 /// A file's header and metadata, without its audio.
 pub struct Opened {
     pub info: Info,
@@ -276,13 +310,16 @@ pub fn open(path: &Path) -> Result<Opened, String> {
 
 /// The whole of `path` read once: the header, the metadata, the levels
 /// for the meters, and the spectrogram of the whole file as `spec` asks,
-/// about `columns` wide.
+/// about `columns` wide. Where a look at the file's end tells its length,
+/// `early` gets the file as it opened, and then its spectrogram a stretch at
+/// a time, in no order.
 pub fn load(
     path: &Path,
     spec: Spec,
     columns: usize,
     cancel: &AtomicBool,
     progress: &AtomicU32,
+    early: &(dyn Fn(Part) + Sync),
 ) -> Result<(Loaded, Analysis), String> {
     let Opened {
         mut info,
@@ -301,6 +338,23 @@ pub fn load(
     let mut trusted = None;
     if planned > 0 {
         let whole = 0..planned;
+        info.frames = planned;
+        let mut details = details.clone();
+        details
+            .sections
+            .insert(0, ("File".into(), file_rows(path, &info)));
+        let opened = Loaded {
+            info: info.clone(),
+            meta: meta.clone(),
+            details,
+            source: source.clone(),
+            levels: Levels::new(info.sample_rate, channels),
+            edits: edits.clone(),
+        };
+        let silent = Plan::new(spec, whole.clone(), planned, channels, columns)
+            .blank()
+            .finish();
+        early(Part::Opened(Box::new((opened, silent))));
         let Some(study) = study(
             &source,
             channels,
@@ -311,6 +365,7 @@ pub fn load(
             Some(&mut levels),
             cancel,
             progress,
+            Some(early),
         )?
         else {
             return Err("cancelled".into());
@@ -387,6 +442,7 @@ pub fn analyse(
         None,
         cancel,
         progress,
+        None,
     )?;
     Ok(study.map(|study| study.analysis))
 }
@@ -428,6 +484,7 @@ fn study(
     levels: Option<&mut Levels>,
     cancel: &AtomicBool,
     progress: &AtomicU32,
+    early: Option<&(dyn Fn(Part) + Sync)>,
 ) -> Result<Option<Study>, String> {
     let plan = Plan::new(spec, range.clone(), frames, channels, columns);
     let mut analysis = plan.blank();
@@ -539,6 +596,13 @@ fn study(
                 }
                 let done = done.fetch_add(reads.len(), Ordering::Relaxed) + reads.len();
                 report(progress, done, range.len());
+            }
+            if let Some(early) = early {
+                early(Part::Filled(Filled {
+                    columns: stretch.columns,
+                    planes: stretch.planes.iter().map(|p| p.to_vec()).collect(),
+                    envelope: stretch.envelope.iter().map(|e| e.to_vec()).collect(),
+                }));
             }
         },
     );
@@ -1631,7 +1695,8 @@ pub(crate) mod tests {
             &wav::tests::build_channels(false, 2, &[], &samples),
         );
         let (cancel, progress) = idle();
-        let (loaded, analysis) = load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress).unwrap();
+        let (loaded, analysis) =
+            load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(loaded.info.frames, 96_000);
         assert_eq!(analysis.envelope.len(), 2);
@@ -1649,7 +1714,7 @@ pub(crate) mod tests {
         let samples: Vec<i16> = (0..200_000).map(|i| (i % 30_000) as i16).collect();
         let path = temp_file("pieces.wav", &wav::tests::build(false, &[], &samples));
         let (cancel, progress) = idle();
-        let (loaded, _) = load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress).unwrap();
+        let (loaded, _) = load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).unwrap();
         let mut reader = Reader::open(&loaded.source, 1).unwrap();
         let mut big = vec![0.0; 150_000];
         assert_eq!(reader.read(40_000, &mut big).unwrap(), 150_000);
@@ -1668,7 +1733,8 @@ pub(crate) mod tests {
         let samples: Vec<i16> = (0..30_000).map(|i| (i % 20_000) as i16).collect();
         let path = temp_file("timeline.aiff", &aiff(&samples, 48_000));
         let (cancel, progress) = idle();
-        let (loaded, analysis) = load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress).unwrap();
+        let (loaded, analysis) =
+            load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).unwrap();
         assert!(matches!(loaded.source, Source::Coded(_)));
         assert_eq!((loaded.info.frames, analysis.range.end), (30_000, 30_000));
 
@@ -1693,8 +1759,8 @@ pub(crate) mod tests {
         let aiff = temp_file("side.aiff", &aiff(&samples, 48_000));
         let wav = temp_file("side.wav", &wav::tests::build(false, &[], &samples));
         let (cancel, progress) = idle();
-        let (coded, a) = load(&aiff, mix(), DEFAULT_COLUMNS, &cancel, &progress).unwrap();
-        let (pcm, b) = load(&wav, mix(), DEFAULT_COLUMNS, &cancel, &progress).unwrap();
+        let (coded, a) = load(&aiff, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).unwrap();
+        let (pcm, b) = load(&wav, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).unwrap();
         assert!(matches!(coded.source, Source::Coded(_)));
         assert_eq!(coded.info.frames, pcm.info.frames);
         assert!(a.planes == b.planes && a.envelope == b.envelope);
@@ -1718,6 +1784,34 @@ pub(crate) mod tests {
         assert!(zoom(&coded).planes == zoom(&pcm).planes);
         std::fs::remove_file(&aiff).unwrap();
         std::fs::remove_file(&wav).unwrap();
+    }
+
+    #[test]
+    fn a_load_hands_on_the_file_first_and_then_all_of_its_spectrogram() {
+        let samples: Vec<i16> = (0..400_000).map(|i| (i % 97) as i16 * 90).collect();
+        let path = temp_file("early.aiff", &aiff(&samples, 48_000));
+        let parts = Mutex::new(Vec::new());
+        let (cancel, progress) = (AtomicBool::new(false), AtomicU32::new(0));
+        let early = |part| parts.lock().unwrap().push(part);
+        let (loaded, analysis) =
+            load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress, &early).unwrap();
+        let mut parts = parts.into_inner().unwrap().into_iter();
+        let Some(Part::Opened(opened)) = parts.next() else {
+            panic!("the file does not come first");
+        };
+        let (opened, mut filled) = *opened;
+        assert_eq!(opened.info.frames, loaded.info.frames);
+        assert_eq!(opened.details.sections[0].0, "File");
+        assert!(filled.planes != analysis.planes);
+        for part in parts {
+            let Part::Filled(part) = part else {
+                panic!("the file comes twice");
+            };
+            part.put(&mut filled);
+        }
+        assert!(filled.planes == analysis.planes);
+        assert!(filled.envelope == analysis.envelope);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1750,7 +1844,8 @@ pub(crate) mod tests {
         let (cancel, progress) = idle();
         // Columns longer than a part, and columns a few to a part.
         for columns in [4, DEFAULT_COLUMNS] {
-            let (loaded, analysis) = load(&path, mix(), columns, &cancel, &progress).unwrap();
+            let (loaded, analysis) =
+                load(&path, mix(), columns, &cancel, &progress, &|_| {}).unwrap();
             let whole = spectrogram::tests::analyse_in(
                 &signal,
                 2,
@@ -1880,10 +1975,10 @@ pub(crate) mod tests {
     fn an_empty_or_unknown_file_is_an_error_not_a_panic() {
         let (cancel, progress) = idle();
         let path = temp_file("empty.wav", &wav::tests::build(false, &[], &[]));
-        assert!(load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress).is_err());
+        assert!(load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).is_err());
         std::fs::remove_file(&path).unwrap();
         let path = temp_file("noise.bin", &[7u8; 4096]);
-        assert!(load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress).is_err());
+        assert!(load(&path, mix(), DEFAULT_COLUMNS, &cancel, &progress, &|_| {}).is_err());
         std::fs::remove_file(&path).unwrap();
     }
 }

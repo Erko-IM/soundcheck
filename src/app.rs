@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::ops::{Range, RangeInclusive};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
@@ -302,6 +303,8 @@ impl Default for Views {
 }
 
 enum Job {
+    /// Part of the file loading.
+    Part { generation: u64, part: audio::Part },
     Loaded {
         generation: u64,
         result: Result<Box<(Loaded, Analysis)>, String>,
@@ -819,6 +822,7 @@ impl App {
         self.player = None;
         self.edits = None;
         self.saved = None;
+        self.written = written(&path);
         self.renaming = None;
         self.rename_error = None;
         self.save_error = None;
@@ -839,12 +843,21 @@ impl App {
             self.columns,
         );
         std::thread::spawn(move || {
+            let early = |part| {
+                let opened = matches!(part, audio::Part::Opened(_));
+                let _ = tx.send(Job::Part { generation, part });
+                // The rest shows as the window is drawn while a job runs.
+                if opened {
+                    ctx.request_repaint();
+                }
+            };
             // A decoder panic on a hostile or damaged file must end as an
             // error, not as a spinner that never stops.
-            let result =
-                std::panic::catch_unwind(|| audio::load(&path, spec, columns, &cancel, &progress))
-                    .unwrap_or_else(|_| Err("the decoder crashed on this file".into()))
-                    .map(Box::new);
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                audio::load(&path, spec, columns, &cancel, &progress, &early)
+            }))
+            .unwrap_or_else(|_| Err("the decoder crashed on this file".into()))
+            .map(Box::new);
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -1069,36 +1082,50 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(job) = self.rx.try_recv() {
             match job {
+                Job::Part { generation, part } if generation == self.generation => match part {
+                    audio::Part::Opened(opened) => {
+                        let (opened, silent) = *opened;
+                        self.show_file(ctx, opened, silent);
+                    }
+                    audio::Part::Filled(filled) => {
+                        if let Some(whole) = &mut self.whole {
+                            filled.put(&mut whole.analysis);
+                            whole.look = None;
+                        }
+                    }
+                },
                 Job::Loaded { generation, result } if generation == self.generation => {
                     self.loading = None;
                     match result {
                         Ok(done) => {
-                            let (mut loaded, analysis) = *done;
+                            let (loaded, analysis) = *done;
                             let stale = analysis.spec != self.spec();
-                            self.view = 0.0..loaded.info.frames as f64;
-                            self.probe = Some(Probe::new(
-                                loaded.source.clone(),
-                                usize::from(loaded.info.channels),
-                                loaded.info.frames,
-                                ctx.clone(),
-                            ));
-                            self.meters = Meters::default();
-                            self.saved = loaded.edits.take();
-                            self.edits = self.saved.clone();
-                            self.current = Some(loaded);
-                            self.written = self.file.as_deref().and_then(written);
-                            self.whole = Some(Shown::new(analysis));
+                            let frames = loaded.info.frames;
+                            match (&mut self.current, &mut self.whole) {
+                                (Some(current), Some(whole)) if current.info.frames == frames => {
+                                    current.levels = loaded.levels;
+                                    whole.analysis = analysis;
+                                    whole.look = None;
+                                }
+                                _ => self.show_file(ctx, loaded, analysis),
+                            }
                             // The settings changed while the file loaded.
                             if stale {
                                 self.analyse(ctx, true);
-                            }
-                            if std::mem::take(&mut self.play_when_loaded) {
-                                self.toggle_play();
                             }
                         }
                         Err(e) => {
                             self.error = Some(e);
                             self.play_when_loaded = false;
+                            self.current = None;
+                            self.whole = None;
+                            self.detail = None;
+                            self.detail_job = None;
+                            self.player = None;
+                            self.probe = None;
+                            self.edits = None;
+                            self.saved = None;
+                            self.view = 0.0..0.0;
                         }
                     }
                 }
@@ -1150,11 +1177,49 @@ impl App {
         }
     }
 
+    /// Shows `loaded` from its start to its end, with `analysis` the
+    /// spectrogram of all of it. It shows once it opens, and afresh once it
+    /// has loaded if it then turned out to be of another length.
+    fn show_file(&mut self, ctx: &egui::Context, mut loaded: Loaded, analysis: Analysis) {
+        self.play_when_loaded |= self.player.take().is_some_and(|p| p.is_playing());
+        let frames = loaded.info.frames;
+        self.view = 0.0..frames as f64;
+        self.cursor = self.cursor.filter(|&at| at < frames);
+        self.selection = None;
+        self.regions.clear();
+        self.detail = None;
+        self.detail_job = None;
+        self.asked = None;
+        self.probe = Some(Probe::new(
+            loaded.source.clone(),
+            usize::from(loaded.info.channels),
+            frames,
+            ctx.clone(),
+        ));
+        self.meters = Meters::default();
+        self.saved = loaded.edits.take();
+        self.edits = self.saved.clone();
+        self.current = Some(loaded);
+        self.whole = Some(Shown::new(analysis));
+        if std::mem::take(&mut self.play_when_loaded) {
+            self.toggle_play();
+        }
+    }
+
+    /// The file is being read or written: nothing in it is changed until
+    /// that is done.
+    fn held(&self) -> bool {
+        self.saving.is_some() || self.loading.is_some()
+    }
+
     fn settings_changed(&mut self, ctx: &egui::Context) {
         if self.current.is_none() {
             return;
         }
-        self.analyse(ctx, true);
+        // Once a load is done, it sees whether the settings changed.
+        if self.loading.is_none() {
+            self.analyse(ctx, true);
+        }
         if self.zoomed() {
             self.analyse(ctx, false);
         } else {
@@ -1165,7 +1230,7 @@ impl App {
 
     /// Writes the edited metadata and markers into the file.
     fn save(&mut self, ctx: &egui::Context) {
-        if self.saving.is_some() {
+        if self.held() {
             return;
         }
         self.save_error = None;
@@ -1346,9 +1411,10 @@ impl App {
             self.rename_error = None;
             return;
         }
-        // The save under way puts its file where this one is.
-        if self.saving.is_some() {
-            self.rename_error = Some("Not renamed while a save is under way.".into());
+        // A save puts its file where this one is, and a load reads on from
+        // where it was.
+        if self.held() {
+            self.rename_error = Some("Not renamed while the file is read or saved.".into());
             return;
         }
         self.release();
@@ -1435,11 +1501,8 @@ impl App {
 
     fn add_marker(&mut self) {
         let (at, selection) = (self.cursor.unwrap_or(0), self.selection.clone());
-        let Some(edits) = self
-            .edits
-            .as_mut()
-            .filter(|e| e.wav && self.saving.is_none())
-        else {
+        let held = self.held();
+        let Some(edits) = self.edits.as_mut().filter(|e| e.wav && !held) else {
             return;
         };
         let (frame, length) = selection.map_or((at, 0), |s| (s.start, s.len()));
@@ -1625,6 +1688,8 @@ impl App {
                 self.detail_due
             };
             match due {
+                // A load under way fills the whole file's in, and is let end.
+                Some(_) if whole && self.loading.is_some() => {}
                 Some(at) if now >= at => self.analyse(ctx, whole),
                 Some(at) => ctx.request_repaint_after(at - now),
                 None => {}
@@ -2155,10 +2220,7 @@ impl App {
             self.settings.speed = 1.0;
         }
         ui.add_space(4.0);
-        let (dirty, can_rename) = (
-            self.dirty(),
-            self.current.is_some() && self.saving.is_none(),
-        );
+        let (dirty, can_rename) = (self.dirty(), self.current.is_some() && !self.held());
         let (mut start_rename, mut rename, mut keep_name, mut save, mut revert) =
             (false, None, false, false, false);
         ui.horizontal(|ui| {
@@ -2431,7 +2493,7 @@ impl App {
         let playing = self.player.as_ref().is_some_and(Player::is_playing)
             || (loading && self.play_when_loaded);
         let has_file = self.current.is_some();
-        let can_mark = self.edits.as_ref().is_some_and(|e| e.wav) && self.saving.is_none();
+        let can_mark = self.edits.as_ref().is_some_and(|e| e.wav) && !self.held();
         ui.horizontal_wrapped(|ui| {
             let label = if playing { "Pause" } else { "Play" };
             let play = egui::Button::new(label).min_size(Vec2::new(64.0, 0.0));
@@ -3208,7 +3270,7 @@ impl App {
             if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
-            let locked = self.saving.is_some();
+            let locked = self.held();
             let Some(m) = self
                 .edits
                 .as_mut()
@@ -3672,7 +3734,7 @@ impl App {
         Self::claim(ui);
         ui.add_space(4.0);
         let count = self.markers().len();
-        let can_add = self.edits.as_ref().is_some_and(|e| e.wav) && self.saving.is_none();
+        let can_add = self.edits.as_ref().is_some_and(|e| e.wav) && !self.held();
         let mut add = false;
         ui.horizontal(|ui| {
             ui.strong(format!("Markers ({count})"));
@@ -3684,7 +3746,7 @@ impl App {
         if add {
             self.add_marker();
         }
-        let (rate, locked) = (self.rate(), self.saving.is_some());
+        let (rate, locked) = (self.rate(), self.held());
         let action = match (&self.current, self.edits.as_mut().filter(|e| e.wav)) {
             (Some(_), Some(edits)) if edits.markers.is_empty() => {
                 ui.weak("M marks the playhead, or a selected stretch as a region. Saving keeps them in the file as standard WAV cue points, as recorders and Reaper write them.");
@@ -3717,7 +3779,7 @@ impl App {
         Self::claim(ui);
         ui.add_space(4.0);
         ui.strong("Metadata");
-        let locked = self.saving.is_some();
+        let locked = self.held();
         match &self.current {
             Some(current) => views::metadata(ui, &current.details, self.edits.as_mut(), locked),
             None => {
@@ -3982,6 +4044,8 @@ fn summary(c: &Loaded, pitch: f32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::PoisonError;
+
     use super::*;
     use eframe::Storage;
     use std::collections::HashMap;
@@ -4153,8 +4217,53 @@ mod tests {
     #[test]
     fn neither_the_window_nor_the_part_in_view_waits_for_the_threads_reading_a_whole_file() {
         let mut window = Headless::open("waits", &[("one.wav", 4)]);
-        // Every shared thread held, as by a long file, until let go below or
-        // for as long as it takes to be sure something waited for them.
+        let let_go = hold_threads();
+        window.app.settings.brightness = 20.0;
+        drop(window.frame(Vec::new()));
+        window.app.set_view(48_000.0, 48_000.0);
+        window.settle();
+        assert_eq!(window.app.detail.as_ref().unwrap().textures.len(), 1);
+        assert!(let_go(), "it waited");
+    }
+
+    #[test]
+    fn a_file_shows_and_plays_while_it_loads_and_is_changed_only_after() {
+        let mut window = Headless::open("early", &[("one.wav", 1), ("two.wav", 4)]);
+        let let_go = hold_threads();
+        let (ctx, two) = (window.ctx.clone(), window.folder.join("two.wav"));
+        window.app.open(&ctx, two);
+        while window.app.current.is_none() {
+            assert!(window.app.loading.is_some(), "it loaded all at once");
+            drop(window.frame(Vec::new()));
+        }
+        assert_eq!(window.app.frames(), 192_000);
+        assert_eq!(window.app.view, 0.0..192_000.0);
+        // A view zoomed into, and a place picked, stay once it has loaded.
+        window.app.set_view(48_000.0, 48_000.0);
+        window.app.seek(50_000);
+        window.app.add_marker();
+        assert!(window.app.markers().is_empty());
+        window.app.rename_to(&ctx, "three");
+        assert!(window.app.rename_error.is_some());
+        window.app.settings.fft = 512;
+        window.app.settings_changed(&ctx);
+        assert!(window.app.whole_job.is_none(), "it is read twice at once");
+        assert!(let_go(), "it waited");
+        window.settle();
+        assert_eq!(window.app.view, 48_000.0..96_000.0);
+        assert_eq!(window.app.cursor, Some(50_000));
+        assert_eq!(window.app.whole.as_ref().unwrap().analysis.spec.fft, 512);
+        window.app.add_marker();
+        assert_eq!(window.app.markers().len(), 1);
+    }
+
+    /// Holds every shared thread, as a long file does, until the function
+    /// it gives is called, or for as long as it takes to be sure something
+    /// waited for them: then that is false.
+    fn hold_threads() -> impl FnOnce() -> bool {
+        // Two tests that each held some would wait for each other.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let held = Arc::new((AtomicU32::new(0), AtomicBool::new(false)));
         let holding = std::thread::spawn({
             let held = Arc::clone(&held);
@@ -4175,14 +4284,12 @@ mod tests {
         while (held.0.load(Ordering::SeqCst) as usize) < rayon::current_num_threads() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        window.app.settings.brightness = 20.0;
-        drop(window.frame(Vec::new()));
-        window.app.set_view(48_000.0, 48_000.0);
-        window.settle();
-        assert_eq!(window.app.detail.as_ref().unwrap().textures.len(), 1);
-        held.1.store(true, Ordering::SeqCst);
-        let let_go = holding.join().unwrap();
-        assert!(let_go.into_iter().all(|in_time| in_time), "it waited");
+        move || {
+            held.1.store(true, Ordering::SeqCst);
+            let in_time = holding.join().unwrap();
+            drop(one);
+            in_time.into_iter().all(|in_time| in_time)
+        }
     }
 
     #[test]
