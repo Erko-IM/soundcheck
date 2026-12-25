@@ -1593,6 +1593,23 @@ pub(crate) fn clock_with(seconds: f64, decimals: usize) -> String {
     text
 }
 
+/// A file's size, counted in thousands as the Finder counts it.
+pub fn size(bytes: u64) -> String {
+    let b = bytes as f64;
+    // Each unit ends where its own rounding would show a thousand of it.
+    if bytes < 1000 {
+        format!("{bytes} B")
+    } else if b < 999.5e3 {
+        format!("{:.0} KB", b / 1e3)
+    } else if b < 999.95e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b < 999.995e9 {
+        format!("{:.2} GB", b / 1e9)
+    } else {
+        format!("{:.2} TB", b / 1e12)
+    }
+}
+
 /// Time of day, wrapping past midnight.
 pub fn wall(seconds: f64) -> String {
     wall_with(seconds, 0)
@@ -1780,6 +1797,19 @@ mod tests {
         assert_eq!(parse_hz("0.5m"), Some(500_000.0));
         assert_eq!(parse_hz("loud"), None);
         assert_eq!(parse_hz("-3"), None);
+    }
+
+    #[test]
+    fn a_size_takes_the_unit_it_reads_best_in() {
+        let sizes = [0, 999, 1_000, 999_499, 999_500, 45_300_000, 999_950_000];
+        assert_eq!(
+            sizes.map(size),
+            [
+                "0 B", "999 B", "1 KB", "999 KB", "1.0 MB", "45.3 MB", "1.00 GB"
+            ]
+        );
+        assert_eq!(size(1_524_000_000), "1.52 GB");
+        assert_eq!(size(999_995_000_000), "1.00 TB");
     }
 
     #[test]

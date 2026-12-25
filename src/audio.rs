@@ -38,6 +38,7 @@ use crate::levels::Levels;
 use crate::meta::{self, Details, Meta};
 use crate::spectrogram::{Analysis, Plan, Room, Spec};
 use crate::tags;
+use crate::views;
 use crate::wav::{self, SampleKind};
 
 /// A timestamp further ahead than this is a damaged one, not a gap.
@@ -993,10 +994,7 @@ pub fn file_rows(path: &Path, info: &Info) -> Vec<(String, String)> {
     vec![
         ("Name".into(), name.unwrap_or_default()),
         ("Folder".into(), folder.unwrap_or_default()),
-        (
-            "Size".into(),
-            format!("{:.1} MB", info.bytes as f64 / 1_000_000.0),
-        ),
+        ("Size".into(), views::size(info.bytes)),
         ("Format".into(), format!("{}{bits}", info.container)),
         ("Sample rate".into(), format!("{} Hz", info.sample_rate)),
         ("Channels".into(), info.channels.to_string()),

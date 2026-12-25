@@ -4,9 +4,9 @@
 //! reader nor a folder of a hundred thousand recordings holds up the window.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -16,7 +16,8 @@ use eframe::egui::{
 use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
 
-use crate::search::{Found, Search};
+use crate::facts::{Detail, Facts, Picked};
+use crate::search::{Entry as Known, Found, Search};
 use crate::views;
 
 /// How often the shortcuts are looked for again, for a card put back in.
@@ -297,10 +298,11 @@ pub struct Shortcut {
 }
 
 /// What the explorer shows besides the tree: the shortcuts, which it adds
-/// to and takes from, and the search.
+/// to and takes from, the search, and what the rows say past the names.
 pub struct Parts<'a> {
     pub shortcuts: Option<&'a mut Vec<Shortcut>>,
     pub search: bool,
+    pub details: Picked,
 }
 
 pub struct Explorer {
@@ -324,6 +326,9 @@ pub struct Explorer {
     tx: mpsc::Sender<(PathBuf, Result<Listing, Unreadable>)>,
     rx: mpsc::Receiver<(PathBuf, Result<Listing, Unreadable>)>,
     search: Search,
+    /// What the rows say past the names, read as they come into view and
+    /// kept by the search.
+    facts: Facts,
     /// The search's matches show in place of the tree.
     searching: bool,
     /// Whether each shortcut was there when last looked for, when that was,
@@ -353,6 +358,7 @@ impl Default for Explorer {
             tx,
             rx,
             search: Search::default(),
+            facts: Facts::default(),
             searching: false,
             there: HashMap::new(),
             looked: None,
@@ -382,9 +388,10 @@ impl Explorer {
         self.search.refresh();
     }
 
-    /// A file was written to, so the search reads it again.
+    /// A file was written to, so the search and its row read it again.
     pub fn changed(&mut self) {
         self.search.refresh();
+        self.facts.again();
     }
 
     /// Roots the tree at `file`'s folder with `file` selected and in view.
@@ -536,6 +543,11 @@ impl Explorer {
             if let Some(slot) = self.listings.get_mut(&dir) {
                 *slot = Some(entries);
             }
+            // The files in it may have changed as the folder may have.
+            self.facts.again();
+        }
+        for entry in self.facts.take() {
+            self.search.learn(entry);
         }
         // Back from answering macOS, or from its settings, a folder it kept
         // soundcheck out of may be open to it now.
@@ -549,7 +561,9 @@ impl Explorer {
         let Parts {
             mut shortcuts,
             search,
+            details,
         } = parts;
+        let details = details.shown();
         let kept: Option<&[Shortcut]> = shortcuts.as_deref().map(Vec::as_slice);
 
         let mut action = None;
@@ -604,9 +618,9 @@ impl Explorer {
             self.searching = self.search.asks();
         }
         if self.searching {
-            self.results_ui(ui, kept, &mut action);
+            self.results_ui(ui, kept, &details, &mut action);
         } else {
-            self.tree_ui(ui, kept, &mut action);
+            self.tree_ui(ui, kept, &details, &mut action);
         }
         match action? {
             Action::Open(file) => return Some(file),
@@ -687,6 +701,7 @@ impl Explorer {
                 None,
                 chosen,
                 !there,
+                None,
             );
             let tip = if there {
                 path.display().to_string()
@@ -744,6 +759,7 @@ impl Explorer {
         &mut self,
         ui: &mut egui::Ui,
         shortcuts: Option<&[Shortcut]>,
+        details: &[Detail],
         action: &mut Option<Action>,
     ) {
         ui.add(Label::new(RichText::new(self.search.status()).weak().size(11.0)).truncate());
@@ -766,13 +782,14 @@ impl Explorer {
         }
         let search = &self.search;
         let output = scroll.show_rows(ui, height, search.len(), |ui, range| {
+            let columns = Columns::new(ui, details);
             for i in range {
                 let Some(found) = search.result(i) else {
                     continue;
                 };
                 let path = &found.entry.path;
                 let chosen = selected.as_ref() == Some(path);
-                let response = result_row(ui, height, found, chosen)
+                let response = result_row(ui, height, found, chosen, &columns)
                     .on_hover_ui(|ui| found_details(ui, found, search));
                 if response.clicked() {
                     *action = Some(Action::Open(path.clone()));
@@ -790,6 +807,7 @@ impl Explorer {
         &mut self,
         ui: &mut egui::Ui,
         shortcuts: Option<&[Shortcut]>,
+        details: &[Detail],
         action: &mut Option<Action>,
     ) {
         if self.root.is_none() && cfg!(not(windows)) {
@@ -823,17 +841,19 @@ impl Explorer {
                 scroll = scroll.vertical_scroll_offset(top + height - shown);
             }
         }
+        let mut unlooked = Vec::new();
         let output = scroll.show_rows(ui, height, rows.len(), |ui, range| {
+            let columns = Columns::new(ui, details);
             for row in &rows[range] {
                 let (depth, entry, open) = match row {
                     Row::Entry { depth, entry, open } => (*depth, *entry, *open),
                     Row::Loading { depth } => {
-                        draw_row(ui, *depth, height, "Reading…", None, false, false);
+                        draw_row(ui, *depth, height, "Reading…", None, false, false, None);
                         continue;
                     }
                     Row::Unreadable { depth, why } => {
                         let (response, _) =
-                            draw_row(ui, *depth, height, why.label, None, false, true);
+                            draw_row(ui, *depth, height, why.label, None, false, true, None);
                         let response = response.on_hover_text(&why.why);
                         if let Some(settings) = why.settings {
                             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -853,7 +873,8 @@ impl Explorer {
                         } else {
                             "No sound files in this folder"
                         };
-                        let (response, _) = draw_row(ui, *depth, height, label, None, false, true);
+                        let (response, _) =
+                            draw_row(ui, *depth, height, label, None, false, true, None);
                         if *others > 0 {
                             let files = if *others == 1 { "file" } else { "files" };
                             response.on_hover_text(format!(
@@ -865,10 +886,21 @@ impl Explorer {
                 };
                 let toggle = entry.is_dir.then_some(open);
                 let chosen = selected == Some(entry.path.as_path());
+                let known = self.search.known(&entry.path);
+                let file = (!entry.is_dir).then_some((&columns, known.map(|k| &**k)));
+                if file.is_some() && !details.is_empty() && !self.facts.has(&entry.path) {
+                    unlooked.push((entry.path.clone(), known.cloned()));
+                }
                 let (response, elided) =
-                    draw_row(ui, depth, height, &entry.name, toggle, chosen, false);
-                let response = if elided {
-                    response.on_hover_text(&entry.name)
+                    draw_row(ui, depth, height, &entry.name, toggle, chosen, false, file);
+                let response = if elided || (file.is_some() && columns.short) {
+                    response.on_hover_ui(|ui| {
+                        ui.label(&entry.name);
+                        if let Some(known) = known.filter(|_| !details.is_empty()) {
+                            let said: Vec<_> = details.iter().filter_map(|d| d.of(known)).collect();
+                            ui.label(RichText::new(said.join("  ·  ")).weak());
+                        }
+                    })
                 } else {
                     response
                 };
@@ -898,6 +930,7 @@ impl Explorer {
         });
         self.scrolled = (output.state.offset.y, output.inner_rect.height());
         self.follow = false;
+        self.facts.ask(unlooked, ui.ctx());
 
         // The file sits in the root folder, so once that is read it has
         // either been scrolled to or is not listed at all.
@@ -948,9 +981,80 @@ fn shortcut_item(
     }
 }
 
-/// A recording the search found: its name, and after it the folder it is
-/// in, both cut short rather than widening the panel.
-fn result_row(ui: &mut egui::Ui, height: f32, found: &Found, selected: bool) -> egui::Response {
+/// How much of a row the name keeps at least, however much is picked to go
+/// beside it.
+const NAME_SHARE: f32 = 0.45;
+/// Clear room to the left of each column.
+const COLUMN_GAP: f32 = 8.0;
+
+/// Where the rows say what they do past the names: a column for each detail
+/// picked, along the right edge, as many as leave the names their share.
+struct Columns {
+    /// Left to right, each with its width, the room before it included.
+    shown: VecDeque<(Detail, f32)>,
+    width: f32,
+    /// Some of those picked have no room.
+    short: bool,
+}
+
+impl Columns {
+    /// Those of `picked` a row as wide as `ui` has room for, the last first.
+    fn new(ui: &egui::Ui, picked: &[Detail]) -> Self {
+        let room = ui.available_width() * (1.0 - NAME_SHARE);
+        let mut columns = Self {
+            shown: VecDeque::new(),
+            width: 0.0,
+            short: false,
+        };
+        for &detail in picked.iter().rev() {
+            let width = small(ui, detail.widest(), f32::INFINITY).size().x + COLUMN_GAP;
+            if columns.width + width > room {
+                columns.short = true;
+                break;
+            }
+            columns.width += width;
+            columns.shown.push_front((detail, width));
+        }
+        columns
+    }
+
+    /// Paints what `known` says of its recording along the right of `row`,
+    /// dimmer than the name unless the row is `selected`, whose background
+    /// would swallow it.
+    fn paint(&self, ui: &egui::Ui, row: Rect, known: &Known, selected: bool) {
+        let color = if selected {
+            ui.visuals().selection.stroke.color
+        } else {
+            views::AXIS
+        };
+        let mut right = row.right() - ui.spacing().item_spacing.x / 2.0;
+        for &(detail, width) in self.shown.iter().rev() {
+            if let Some(text) = detail.of(known) {
+                let galley = small(ui, &text, width - COLUMN_GAP);
+                let size = galley.size();
+                let at = Pos2::new(right - size.x, row.center().y - size.y / 2.0);
+                ui.painter().galley(at, galley, color);
+            }
+            right -= width;
+        }
+    }
+}
+
+/// `text` as the columns have it, cut short past `width`.
+fn small(ui: &egui::Ui, text: &str, width: f32) -> Arc<egui::Galley> {
+    let wrap = Some(TextWrapMode::Truncate);
+    WidgetText::from(RichText::new(text).size(11.0)).into_galley(ui, wrap, width, TextStyle::Small)
+}
+
+/// A recording the search found: its name, after it the folder it is in,
+/// both cut short rather than widening the panel, and then `columns`.
+fn result_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    found: &Found,
+    selected: bool,
+    columns: &Columns,
+) -> egui::Response {
     let name = &found.entry.name;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -965,7 +1069,7 @@ fn result_row(ui: &mut egui::Ui, height: f32, found: &Found, selected: bool) -> 
             .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
     }
     let pad = ui.spacing().item_spacing.x / 2.0;
-    let width = rect.width() - 2.0 * pad;
+    let width = rect.width() - 2.0 * pad - columns.width;
     let share = if found.folder.is_empty() { 1.0 } else { 0.65 };
     let galley = WidgetText::from(name.as_str()).into_galley(
         ui,
@@ -993,24 +1097,24 @@ fn result_row(ui: &mut egui::Ui, height: f32, found: &Found, selected: bool) -> 
         ui.painter()
             .galley(Pos2::new(left, top), folder, visuals.text_color());
     }
+    columns.paint(ui, rect, &found.entry, selected);
     response
 }
 
-/// What a recording the search found is, on hover: where it is, how long,
-/// when by the date searched, and which of its fields matched.
+/// What a recording the search found is, on hover: where it is, how long and
+/// large, when by the date searched, and which of its fields matched.
 fn found_details(ui: &mut egui::Ui, found: &Found, search: &Search) {
     let entry = &found.entry;
     ui.label(entry.path.display().to_string());
     let mut facts = Vec::new();
-    if let Some(seconds) = entry.seconds {
+    if let Some(seconds) = entry.seconds() {
         facts.push(views::clock(seconds));
     }
+    facts.push(views::size(entry.bytes()));
     if let Some(stamp) = entry.date(search.date()) {
         facts.push(format!("{} {}", search.date().name(), stamp.text()));
     }
-    if !facts.is_empty() {
-        ui.label(RichText::new(facts.join("  ·  ")).weak());
-    }
+    ui.label(RichText::new(facts.join("  ·  ")).weak());
     let matched = found.matched_in(search.words());
     if !matched.is_empty() {
         ui.label(RichText::new(format!("Matched in {}", matched.join(", "))).weak());
@@ -1022,7 +1126,9 @@ fn found_details(ui: &mut egui::Ui, found: &Found, search: &Search) {
 
 /// One row: indent, a triangle for folders, and the name cut short with an
 /// ellipsis rather than widening the panel, `dim` while what it names is
-/// not there. Says whether the name was cut short.
+/// not there. A recording's has `file` too: the columns past its name, and
+/// what is known of it to go in them. Says whether the name was cut short.
+#[allow(clippy::too_many_arguments)]
 fn draw_row(
     ui: &mut egui::Ui,
     depth: usize,
@@ -1031,6 +1137,7 @@ fn draw_row(
     open: Option<bool>,
     selected: bool,
     dim: bool,
+    file: Option<(&Columns, Option<&Known>)>,
 ) -> (egui::Response, bool) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -1056,7 +1163,7 @@ fn draw_row(
     let galley = WidgetText::from(name).into_galley(
         ui,
         Some(TextWrapMode::Truncate),
-        (rect.right() - left).max(0.0),
+        (rect.right() - left - file.map_or(0.0, |(columns, _)| columns.width)).max(0.0),
         TextStyle::Button,
     );
     let top = rect.center().y - galley.size().y / 2.0;
@@ -1067,6 +1174,9 @@ fn draw_row(
         visuals.text_color()
     };
     ui.painter().galley(Pos2::new(left, top), galley, color);
+    if let Some((columns, Some(known))) = file {
+        columns.paint(ui, rect, known, selected);
+    }
     (response, elided)
 }
 
@@ -1193,6 +1303,7 @@ mod tests {
                     Parts {
                         shortcuts: None,
                         search: false,
+                        details: Picked::none(),
                     },
                 );
             });
@@ -1347,6 +1458,7 @@ mod tests {
                         Parts {
                             shortcuts: None,
                             search: false,
+                            details: Picked::none(),
                         },
                     );
                 });
@@ -1454,6 +1566,7 @@ mod tests {
                     Parts {
                         shortcuts: None,
                         search: false,
+                        details: Picked::none(),
                     },
                 );
             });

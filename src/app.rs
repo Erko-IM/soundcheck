@@ -22,6 +22,7 @@ use crate::convert_ui::{self, Converter};
 use crate::edit::Edits;
 use crate::explorer::{self, Explorer, Parts, Shortcut, Swipe};
 use crate::export;
+use crate::facts::Picked;
 use crate::finder::Inbox;
 use crate::levels::{FLOOR_DB, Level};
 use crate::playback::{self, Player, Region, Speed};
@@ -151,6 +152,8 @@ struct Settings {
     pitch: f32,
     /// Folders and files kept at the top of the explorer.
     shortcuts: Vec<Shortcut>,
+    /// What the explorer's rows say of each recording.
+    details: Picked,
     /// What the Convert view converts to, and from.
     convert: convert_ui::Setup,
     /// Columns the spectrogram was last drawn with, so the first file, read
@@ -222,6 +225,7 @@ impl Default for Settings {
             tools: Tools::default(),
             pitch: 0.0,
             shortcuts: Vec::new(),
+            details: Picked::default(),
             convert: convert_ui::Setup::default(),
             columns: spectrogram::DEFAULT_COLUMNS,
         }
@@ -2430,6 +2434,15 @@ impl App {
                     self.area_window = !self.area_window;
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("File details").color(views::AXIS))
+                    .on_hover_text(
+                        "What the file list says of each recording beside its name. Drag the list's edge for more room: what doesn't fit shows on hover",
+                    );
+                for (detail, on) in self.settings.details.each() {
+                    ui.checkbox(on, detail.name());
+                }
+            });
         });
     }
 
@@ -3929,18 +3942,19 @@ impl eframe::App for App {
             ctx.request_repaint_after(left);
         }
 
-        let widest = (ui.available_width() / 6.0).max(140.0);
+        let width = ui.available_width();
         let mut clicked = None;
         let explorer = egui::Panel::left("explorer")
             .resizable(true)
-            .default_size(widest.min(240.0))
+            .default_size((width / 5.0).clamp(140.0, 300.0))
             .min_size(140.0)
-            .max_size(widest)
+            .max_size((width / 3.0).max(140.0))
             .show_collapsible(ui, &mut self.settings.explorer, |ui| {
                 let views = self.settings.views;
                 let parts = Parts {
                     shortcuts: views.shortcuts.then_some(&mut self.settings.shortcuts),
                     search: views.search,
+                    details: self.settings.details,
                 };
                 clicked = self.explorer.ui(ui, parts)
             });
@@ -4053,6 +4067,7 @@ fn summary(c: &Loaded, pitch: f32) -> String {
     parts.extend(info.bits.map(|b| format!("{b}-bit")));
     parts.push(format!("{} ch", info.channels));
     parts.push(views::clock(info.seconds()));
+    parts.push(views::size(info.bytes));
     if pitch != 0.0 {
         parts.push(format!("pitch {pitch:+} semitones"));
     }
@@ -4072,6 +4087,7 @@ mod tests {
     use std::sync::PoisonError;
 
     use super::*;
+    use crate::facts::Detail;
     use eframe::Storage;
     use std::collections::HashMap;
 
@@ -4194,6 +4210,15 @@ mod tests {
             found
         }
 
+        /// Frames until `text` is painted in this many `places`.
+        fn wait_for(&mut self, text: &str, places: usize) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while self.find(text).len() < places {
+                assert!(Instant::now() < deadline, "{text} never showed");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
         fn button(&mut self, pos: Pos2, pressed: bool) {
             drop(self.frame(vec![
                 egui::Event::PointerMoved(pos),
@@ -4241,6 +4266,49 @@ mod tests {
         assert_eq!(window.app.error, None);
         assert_eq!(window.app.frames(), 96_000);
         assert_eq!(window.app.whole.as_ref().unwrap().textures.len(), 1);
+    }
+
+    #[test]
+    fn a_file_says_its_length_and_size_at_the_top_and_in_the_list() {
+        let mut window = Headless::open("details", &[("one.wav", 2), ("two.wav", 3)]);
+        let summary = "WAV  ·  48kHz  ·  16-bit  ·  1 ch  ·  0:02  ·  192 KB";
+        assert_eq!(window.find(summary).len(), 1);
+        // The one not open is read for its row alone.
+        window.wait_for("288 KB", 1);
+        let row = window.find("two.wav")[0];
+        for said in ["0:03", "288 KB"] {
+            let at = window.find(said)[0];
+            assert!(at.left() > row.right() && row.y_range().contains(at.center().y));
+        }
+        // Written to by a save, it says its new size.
+        let edits = window.app.edits.as_mut().unwrap();
+        edits.info.push((*b"ICMT", "heron ".repeat(500)));
+        let ctx = window.ctx.clone();
+        window.app.save(&ctx);
+        window.settle();
+        window.wait_for("195 KB", 1);
+        for (_, on) in window.app.settings.details.each() {
+            *on = false;
+        }
+        assert!(window.find("288 KB").is_empty() && window.find("0:03").is_empty());
+    }
+
+    #[test]
+    fn names_keep_their_room_however_much_is_picked_beside_them() {
+        let name = "a recording with a name longer than any panel.wav";
+        let mut window = Headless::open("narrow", &[(name, 2)]);
+        for (_, on) in window.app.settings.details.each() {
+            *on = true;
+        }
+        window.wait_for("192 KB", 1);
+        // The last columns are the last to go.
+        let length = window.find("0:02");
+        assert_eq!(length.len(), 1);
+        assert!(window.find("16-bit").is_empty());
+        // What has no room is said on hover, as the top of the window has it.
+        let at = Pos2::new(60.0, length[0].center().y);
+        drop(window.frame(vec![egui::Event::PointerMoved(at)]));
+        window.wait_for("WAV  ·  48kHz  ·  16-bit  ·  1 ch  ·  0:02  ·  192 KB", 2);
     }
 
     #[test]
@@ -4506,11 +4574,12 @@ mod tests {
         let mut storage = Memory::default();
         storage.set_string(
             eframe::APP_KEY,
-            "(fft: 4096, views: (meters: false))".to_owned(),
+            "(fft: 4096, views: (meters: false), details: (rate: true, size: false))".to_owned(),
         );
         let back: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         assert_eq!((back.fft, back.contrast), (4096, 90.0));
         assert!(!back.views.meters && back.views.spectrogram && back.views.markers);
+        assert_eq!(back.details.shown(), [Detail::Rate, Detail::Length]);
     }
 
     #[test]

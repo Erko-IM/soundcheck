@@ -15,13 +15,13 @@ use chrono::{DateTime, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeD
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use rayon::prelude::*;
 
-use crate::audio::{self, Opened};
+use crate::audio::{self, Info, Opened};
 use crate::explorer::{folded, is_audio, natural};
 use crate::tags::Kind;
 
 /// Files read at once: enough to keep a fast disk busy, few enough to
 /// leave the rest of the machine to the spectrogram.
-const READERS: usize = 4;
+pub(crate) const READERS: usize = 4;
 const INVALID: Color32 = Color32::from_rgb(235, 70, 60);
 
 /// Which of a recording's dates a search goes by.
@@ -119,7 +119,16 @@ impl Stamp {
     /// As precisely as it is known: `2024`, `2024-05`, `2024-05-01`,
     /// `2024-05-01 21:30`, or with the seconds.
     pub fn text(&self) -> String {
-        let long = self.end - self.start;
+        self.text_of(self.end - self.start)
+    }
+
+    /// As [`text`](Self::text), without the seconds.
+    pub fn minute(&self) -> String {
+        self.text_of((self.end - self.start).max(TimeDelta::minutes(1)))
+    }
+
+    /// Its start, as precisely as a stretch this `long` tells it.
+    fn text_of(&self, long: TimeDelta) -> String {
         let format = if long >= TimeDelta::days(365) {
             "%Y"
         } else if long >= TimeDelta::days(28) {
@@ -331,13 +340,25 @@ pub struct Entry {
     fields: Vec<(String, String)>,
     /// The name and every value, folded for matching.
     text: String,
-    pub seconds: Option<f64>,
+    /// What the header says, if the file could be read.
+    pub info: Option<Info>,
     dates: Vec<(DateKind, Stamp)>,
     /// Why the file could not be read, when it could not.
     pub error: Option<String>,
 }
 
 impl Entry {
+    /// The file's size on the disk.
+    pub fn bytes(&self) -> u64 {
+        self.stamp.0
+    }
+
+    /// How long the recording is, if its header says.
+    pub fn seconds(&self) -> Option<f64> {
+        let info = self.info.as_ref()?;
+        (info.frames > 0).then(|| info.seconds())
+    }
+
     /// The file's first date of `kind`, if it has one.
     pub fn date(&self, kind: DateKind) -> Option<Stamp> {
         self.dates.iter().find(|(k, _)| *k == kind).map(|(_, s)| *s)
@@ -373,9 +394,26 @@ fn away(disk: &fs::Metadata) -> bool {
     disk.st_flags() & SF_DATALESS != 0
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The same of OneDrive and the like on Windows.
+#[cfg(windows)]
+fn away(disk: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    disk.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn away(_: &fs::Metadata) -> bool {
     false
+}
+
+/// The file at `path` as [`read`] makes it, or `known`, what was read of it
+/// before, if it has not changed since.
+pub(crate) fn look(path: &Path, disk: &fs::Metadata, known: Option<&Arc<Entry>>) -> Arc<Entry> {
+    match known {
+        Some(entry) if entry.stamp == stamp(disk) => Arc::clone(entry),
+        _ => Arc::new(read(path, disk)),
+    }
 }
 
 /// The file at `path` read for searching: its metadata and tags, its
@@ -391,7 +429,7 @@ fn read(path: &Path, disk: &fs::Metadata) -> Entry {
         .unwrap_or_default();
     let mut fields = Vec::new();
     let mut dates = Vec::new();
-    let mut seconds = None;
+    let mut info = None;
     // A search must not fetch every recording it looks through.
     let opened = if away(disk) {
         Err("only in the cloud, so found by its name and folder until it is downloaded".into())
@@ -403,12 +441,10 @@ fn read(path: &Path, disk: &fs::Metadata) -> Entry {
     };
     let error = match opened {
         Ok(opened) => {
-            if opened.info.frames > 0 {
-                seconds = Some(opened.info.seconds());
-            }
             // Past the name and the folder, which the search has anyway.
             fields.extend(audio::file_rows(path, &opened.info).into_iter().skip(2));
             describe(&opened, &mut fields, &mut dates);
+            info = Some(opened.info);
             None
         }
         Err(e) => Some(e),
@@ -433,7 +469,7 @@ fn read(path: &Path, disk: &fs::Metadata) -> Entry {
         stamp: stamp(disk),
         fields,
         text,
-        seconds,
+        info,
         dates,
         error,
     }
@@ -764,7 +800,7 @@ impl Filter {
                         && self.to.is_none_or(|to| s.end <= to)
                 }))
             && (!long
-                || entry.seconds.is_some_and(|len| {
+                || entry.seconds().is_some_and(|len| {
                     self.shortest.is_none_or(|s| len >= s) && self.longest.is_none_or(|l| len <= l)
                 }))
     }
@@ -816,6 +852,16 @@ impl Search {
     /// that could not be read.
     pub fn try_shut(&mut self) {
         self.stale |= self.shut > 0;
+    }
+
+    /// What was last read of `path`, by a search or for its row.
+    pub fn known(&self, path: &Path) -> Option<&Arc<Entry>> {
+        self.known.get(path)
+    }
+
+    /// Keeps `entry`, read for its row, so that no search reads it again.
+    pub fn learn(&mut self, entry: Arc<Entry>) {
+        self.known.insert(entry.path.clone(), entry);
     }
 
     pub fn len(&self) -> usize {
@@ -918,10 +964,7 @@ impl Search {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let entry = match known.get(&path) {
-                    Some(entry) if entry.stamp == stamp(&disk) => Arc::clone(entry),
-                    _ => Arc::new(read(&path, &disk)),
-                };
+                let entry = look(&path, &disk, known.get(&path));
                 if tx.send(Update::Read(entry)).is_err() {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -1218,6 +1261,13 @@ mod tests {
     }
 
     #[test]
+    fn a_time_reads_to_the_minute_and_no_date_as_more_than_it_is() {
+        let brief = |t| parse_stamp(t).unwrap().minute();
+        assert_eq!(brief("2024-05-01 21:30:05"), "2024-05-01 21:30");
+        assert_eq!(brief("2024-05"), "2024-05");
+    }
+
+    #[test]
     fn an_audiomoth_comment_says_when_it_recorded() {
         let comment =
             "Recorded at 21:30:00 01/05/2024 (UTC+1) by AudioMoth 24F319045FB6F4C2 at medium gain";
@@ -1321,7 +1371,15 @@ mod tests {
             stamp: (0, None, false),
             fields: vec![("Title (ID3v2.4)".into(), text.into())],
             text: format!("{name}\n{text}").to_lowercase(),
-            seconds,
+            info: seconds.map(|s| Info {
+                container: "WAV".into(),
+                sample_rate: 48_000,
+                channels: 1,
+                bits: Some(16),
+                coding: audio::Coding::Int(16),
+                frames: (s * 48_000.0) as usize,
+                bytes: 0,
+            }),
             dates,
             error: None,
             path,
@@ -1488,7 +1546,7 @@ mod tests {
             "{}",
             flac.text
         );
-        assert!(flac.seconds.is_some_and(|s| s > 0.0));
+        assert!(flac.seconds().is_some_and(|s| s > 0.0));
         assert!(flac.date(DateKind::Modified).is_some() && flac.date(DateKind::Created).is_some());
         let found = Found::new(Arc::new(flac), &root);
         assert_eq!(found.folder, "Day 2");

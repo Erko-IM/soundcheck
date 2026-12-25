@@ -10,6 +10,7 @@ mod cpu;
 mod edit;
 mod explorer;
 mod export;
+mod facts;
 mod finder;
 mod flac;
 mod levels;
