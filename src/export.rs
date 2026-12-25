@@ -181,8 +181,9 @@ pub fn export(
     for plane in 0..analysis.planes.len() {
         let top = room.top + plane * (rows + room.gap);
         if held_rows > 0 {
+            let all = 0..analysis.columns;
             let image =
-                spectrogram::colorize(&analysis, plane, rate, &r.view, r.gradient, held_rows);
+                spectrogram::colorize(&analysis, plane, all, rate, &r.view, r.gradient, held_rows);
             canvas.image(room.left, top + past, &image);
         }
         if past > 0 {

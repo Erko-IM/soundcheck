@@ -10,11 +10,12 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Key, KeyboardShortcut, Label, Modifiers, Painter,
-    PointerButton, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit,
+    self, Align2, Color32, ColorImage, CursorIcon, FontId, Key, KeyboardShortcut, Label, Modifiers,
+    Painter, PointerButton, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit,
     TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use rayon::ThreadPool;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Loaded};
@@ -402,6 +403,8 @@ struct Shown {
     textures: Vec<TextureHandle>,
     /// What the images were coloured with, and the rows each has.
     look: Option<(Look, usize)>,
+    /// Columns worked out since the images were coloured.
+    fresh: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -416,10 +419,13 @@ impl Shown {
             analysis,
             textures: Vec::new(),
             look: None,
+            fresh: Vec::new(),
         }
     }
 
-    /// The images coloured as `look` has it, `rows` tall.
+    /// The images coloured as `look` has it, `rows` tall: all of them, or
+    /// while a load fills the analysis in only the columns that have come in,
+    /// as colouring takes the threads that read the file.
     fn refresh(
         &mut self,
         ctx: &egui::Context,
@@ -428,24 +434,47 @@ impl Shown {
         sample_rate: u32,
         name: &str,
     ) {
-        if self.look == Some((look, rows)) {
+        let mut columns = joined(std::mem::take(&mut self.fresh));
+        let analysis = &self.analysis;
+        let coloured = self.look == Some((look, rows));
+        if !coloured {
+            columns = std::iter::once(0..analysis.columns).collect();
+        } else if spectrogram::held(&look.view, sample_rate, analysis.spec.fft).is_none() {
+            // A band past what the file holds shows none of its columns.
             return;
         }
         self.look = Some((look, rows));
-        let planes = self.analysis.planes.len();
-        for plane in 0..planes {
-            let analysis = &self.analysis;
-            let image = run_on(&COLOURING, || {
-                spectrogram::colorize(
-                    analysis,
-                    plane,
-                    sample_rate,
-                    &look.view,
-                    look.colormap.gradient(),
-                    rows,
-                )
-            });
+        let parts: Vec<(usize, Range<usize>)> = (0..analysis.planes.len())
+            .flat_map(|plane| columns.iter().map(move |c| (plane, c.clone())))
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let gradient = look.colormap.gradient();
+        let images: Vec<(usize, usize, ColorImage)> = run_on(&COLOURING, || {
+            parts
+                .into_par_iter()
+                .map(|(plane, columns)| {
+                    let first = columns.start;
+                    let view = &look.view;
+                    let image = spectrogram::colorize(
+                        analysis,
+                        plane,
+                        columns,
+                        sample_rate,
+                        view,
+                        gradient,
+                        rows,
+                    );
+                    (plane, first, image)
+                })
+                .collect()
+        });
+        for (plane, first, image) in images {
             match self.textures.get_mut(plane) {
+                Some(texture) if coloured => {
+                    texture.set_partial([first, 0], image, TextureOptions::LINEAR);
+                }
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
                 None => self.textures.push(ctx.load_texture(
                     format!("{name}-{plane}"),
@@ -455,6 +484,19 @@ impl Shown {
             }
         }
     }
+}
+
+/// `ranges` in order, those that meet as one.
+fn joined(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|r| r.start);
+    ranges.dedup_by(|next, last| {
+        let meet = next.start <= last.end;
+        if meet {
+            last.end = last.end.max(next.end);
+        }
+        meet
+    });
+    ranges
 }
 
 /// What a click picks for the keys: a slider for the arrow keys, the file
@@ -1101,8 +1143,7 @@ impl App {
                     }
                     audio::Part::Filled(filled) => {
                         if let Some(whole) = &mut self.whole {
-                            filled.put(&mut whole.analysis);
-                            whole.look = None;
+                            whole.fresh.push(filled.put(&mut whole.analysis));
                         }
                     }
                 },
@@ -1116,8 +1157,9 @@ impl App {
                             match (&mut self.current, &mut self.whole) {
                                 (Some(current), Some(whole)) if current.info.frames == frames => {
                                     current.levels = loaded.levels;
+                                    // The same as its stretches came to, and
+                                    // coloured as they came.
                                     whole.analysis = analysis;
-                                    whole.look = None;
                                 }
                                 _ => self.show_file(ctx, loaded, analysis),
                             }
@@ -4110,11 +4152,41 @@ mod tests {
         fn flush(&mut self) {}
     }
 
+    /// The images a screen holds, as egui hands them to it.
+    #[derive(Default)]
+    struct Images(HashMap<egui::TextureId, ColorImage>);
+
+    impl Images {
+        fn take(&mut self, delta: &mut egui::TexturesDelta) {
+            for (id, changes) in &delta.set {
+                for change in changes {
+                    let egui::ImageData::Color(new) = &change.image;
+                    let Some([left, top]) = change.pos else {
+                        self.0.insert(*id, ColorImage::clone(new));
+                        continue;
+                    };
+                    let old = self
+                        .0
+                        .get_mut(id)
+                        .expect("only an image there changes in part");
+                    let (width, across) = (old.width(), new.width());
+                    let lines = new.pixels.chunks_exact(across).enumerate();
+                    for (row, line) in lines {
+                        old.pixels[(top + row) * width + left..][..across].copy_from_slice(line);
+                    }
+                }
+            }
+            // egui checks that they were taken.
+            delta.clear();
+        }
+    }
+
     /// The window with no screen behind it, and a folder of its own for the
     /// recordings it opens.
     struct Headless {
         app: App,
         ctx: egui::Context,
+        images: Images,
         folder: PathBuf,
         started: Instant,
         /// Pixels to a point.
@@ -4146,6 +4218,7 @@ mod tests {
             let mut window = Self {
                 app,
                 ctx,
+                images: Images::default(),
                 folder,
                 started: Instant::now(),
                 ppp: 1.0,
@@ -4169,8 +4242,7 @@ mod tests {
             let mut output = self
                 .ctx
                 .run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
-            // No screen takes the images, which egui checks for.
-            output.textures_delta.clear();
+            self.images.take(&mut output.textures_delta);
             output
         }
 
@@ -4387,6 +4459,92 @@ mod tests {
             drop(one);
             in_time.into_iter().all(|in_time| in_time)
         }
+    }
+
+    #[test]
+    fn a_picture_coloured_as_its_columns_come_in_is_the_one_coloured_at_once() {
+        let tone = |hz: f64| spectrogram::tests::sine(hz, 48_000.0, 2.0);
+        let stereo: Vec<f32> = std::iter::zip(tone(3_000.0), tone(9_000.0))
+            .flat_map(|(l, r)| [l, r * 0.1])
+            .collect();
+        let analyse = |samples: &[f32]| {
+            let spec = Spec {
+                fft: 512,
+                channels: Channels::All,
+            };
+            let all = 0..samples.len() / 2;
+            spectrogram::tests::analyse_in(samples, 2, spec, all, 100, 100, usize::MAX)
+        };
+        let (silent, heard) = (analyse(&vec![0.0; stereo.len()]), analyse(&stereo));
+        let look = |f_min, brightness| Look {
+            view: View {
+                brightness,
+                contrast: 90.0,
+                f_min,
+                f_max: 60_000.0,
+                log: false,
+            },
+            colormap: Colormap::Viridis,
+        };
+        let ctx = egui::Context::default();
+        let mut images = Images::default();
+        let mut draw = |shown: &mut Shown, look: Look| {
+            shown.refresh(&ctx, look, 300, 48_000, "test");
+            images.take(&mut ctx.tex_manager().write().take_delta());
+            let picture = |t: &TextureHandle| images.0[&t.id()].clone();
+            shown.textures.iter().map(picture).collect::<Vec<_>>()
+        };
+        let at_once = draw(&mut Shown::new(analyse(&stereo)), look(0.0, 10.0));
+        assert_eq!(at_once.len(), 2);
+
+        let mut shown = Shown::new(silent);
+        let bins = heard.bins;
+        // Out of order, with more than one between two redraws, a change of
+        // colours on the way, and a band past what the file holds.
+        for (stretches, look) in [
+            (vec![], look(0.0, 0.0)),
+            (vec![(60, 80), (10, 25)], look(0.0, 0.0)),
+            (vec![(25, 60)], look(0.0, 10.0)),
+            (vec![], look(30_000.0, 10.0)),
+            (vec![(0, 10)], look(30_000.0, 10.0)),
+            (vec![], look(0.0, 10.0)),
+            (vec![(90, 100), (80, 85), (85, 90)], look(0.0, 10.0)),
+        ] {
+            for (start, end) in stretches {
+                let levels = start * bins..end * bins;
+                for (to, from) in shown.analysis.planes.iter_mut().zip(&heard.planes) {
+                    to[levels.clone()].copy_from_slice(&from[levels.clone()]);
+                }
+                shown.fresh.push(start..end);
+            }
+            draw(&mut shown, look);
+        }
+        assert!(draw(&mut shown, look(0.0, 10.0)) == at_once);
+    }
+
+    #[test]
+    fn a_file_loaded_shows_every_column_of_its_spectrogram() {
+        let mut window = Headless::open("columns", &[("one.wav", 1), ("two.wav", 60)]);
+        let let_go = hold_threads();
+        let (ctx, two) = (window.ctx.clone(), window.folder.join("two.wav"));
+        window.app.open(&ctx, two);
+        while window.app.current.is_none() {
+            assert!(window.app.loading.is_some(), "it loaded all at once");
+            drop(window.frame(Vec::new()));
+        }
+        // Nothing of it is read yet, and its images are there to fill in.
+        drop(window.frame(Vec::new()));
+        let_go();
+        window.settle();
+        let picture = |window: &Headless| {
+            let whole = window.app.whole.as_ref().unwrap();
+            window.images.0[&whole.textures[0].id()].clone()
+        };
+        let loaded = picture(&window);
+        assert_eq!(loaded.width(), spectrogram::DEFAULT_COLUMNS);
+        window.app.whole.as_mut().unwrap().look = None;
+        drop(window.frame(Vec::new()));
+        assert!(picture(&window) == loaded);
     }
 
     #[test]

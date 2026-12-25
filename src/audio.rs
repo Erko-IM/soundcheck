@@ -162,8 +162,9 @@ pub struct Filled {
 }
 
 impl Filled {
-    /// Puts the stretch where it goes in `analysis`, laid out as the load's.
-    pub fn put(&self, analysis: &mut Analysis) {
+    /// Puts the stretch where it goes in `analysis`, laid out as the load's,
+    /// and says which columns it is.
+    pub fn put(&self, analysis: &mut Analysis) -> Range<usize> {
         let bins = analysis.bins;
         for (plane, mine) in analysis.planes.iter_mut().zip(&self.planes) {
             plane[self.columns.start * bins..self.columns.end * bins].copy_from_slice(mine);
@@ -176,6 +177,7 @@ impl Filled {
                 }
             }
         }
+        self.columns.clone()
     }
 }
 

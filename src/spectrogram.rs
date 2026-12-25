@@ -540,11 +540,12 @@ pub fn held(view: &View, sample_rate: u32, fft: usize) -> Option<(f32, f32)> {
     (lo < nyquist).then(|| (lo, hi.min(nyquist)))
 }
 
-/// One plane of `a` as an image `rows` tall, top row the highest frequency
-/// the file holds within the band.
+/// `columns` of one plane of `a` as an image `rows` tall, top row the highest
+/// frequency the file holds within the band.
 pub fn colorize(
     a: &Analysis,
     plane: usize,
+    columns: Range<usize>,
     sample_rate: u32,
     view: &View,
     gradient: colorous::Gradient,
@@ -568,10 +569,11 @@ pub fn colorize(
         })
         .collect();
 
-    let db = &a.planes[plane];
-    let mut pixels = vec![Color32::BLACK; a.columns * rows];
+    let db = &a.planes[plane][columns.start * a.bins..columns.end * a.bins];
+    let width = columns.len();
+    let mut pixels = vec![Color32::BLACK; width * rows];
     pixels
-        .par_chunks_mut(a.columns)
+        .par_chunks_mut(width)
         .enumerate()
         .for_each(|(row, line)| {
             // A row a bin tall or more shows the loudest bin it covers, so
@@ -599,7 +601,7 @@ pub fn colorize(
                 *px = lut[(t * 255.0) as usize];
             }
         });
-    ColorImage::new([a.columns, rows], pixels)
+    ColorImage::new([width, rows], pixels)
 }
 
 #[cfg(test)]
@@ -864,7 +866,7 @@ pub(crate) mod tests {
             f_max: 3_500.0,
             log: false,
         };
-        let image = colorize(&a, 0, 48_000, &view, colorous::VIRIDIS, 400);
+        let image = colorize(&a, 0, 0..a.columns, 48_000, &view, colorous::VIRIDIS, 400);
         let column = a.columns / 2;
         let floor = image.pixels[column];
         let lit: Vec<Color32> = (0..400)
@@ -903,8 +905,11 @@ pub(crate) mod tests {
             f_max,
             log: false,
         };
-        let at_limit = colorize(&a, 0, 48_000, &view(24_000.0), colorous::VIRIDIS, 400);
-        let past = colorize(&a, 0, 48_000, &view(96_000.0), colorous::VIRIDIS, 400);
+        let image = |f_max| {
+            let all = 0..a.columns;
+            colorize(&a, 0, all, 48_000, &view(f_max), colorous::VIRIDIS, 400)
+        };
+        let (at_limit, past) = (image(24_000.0), image(96_000.0));
         assert_eq!(at_limit.size, [a.columns, 400]);
         assert!(at_limit.pixels == past.pixels);
     }
