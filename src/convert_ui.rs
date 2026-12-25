@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::convert::{self, Depth, Format, Header, Mp3, Plan, Rate, Target, Vorbis};
 use crate::explorer::{is_audio, natural};
+use crate::names::Names;
 use crate::views;
 
 /// Files converting at once. Each FLAC already shares its blocks out over
@@ -354,7 +355,7 @@ impl Converter {
             return;
         }
         let target = self.setup.target;
-        let mut taken = HashSet::new();
+        let (mut taken, mut names) = (HashSet::new(), Names::default());
         let rows: Vec<Row> = self
             .sources()
             .into_iter()
@@ -368,7 +369,7 @@ impl Converter {
                     let to = if self.setup.replace && same_format {
                         e.path.clone()
                     } else {
-                        convert::path_for(&e.path, target.format, &taken)
+                        convert::path_for(&e.path, target.format, &taken, &mut names)
                     };
                     taken.insert(convert::folded(&to));
                     Ok(Plan {

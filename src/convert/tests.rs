@@ -201,7 +201,7 @@ fn plan(from: &Path, target: &Target) -> Plan {
     let (shape, changes) = shape(&header, target).unwrap();
     Plan {
         from: from.to_owned(),
-        to: path_for(from, target.format, &HashSet::new()),
+        to: path_for(from, target.format, &HashSet::new(), &mut Names::default()),
         shape,
         changes,
         replaces: false,
@@ -759,17 +759,17 @@ fn an_original_that_does_not_give_all_its_audio_is_not_replaced() {
 #[test]
 fn a_new_name_never_takes_another_file_s() {
     let from = temp_file("naming.wav", b"x");
-    let first = path_for(&from, Format::Flac, &HashSet::new());
+    let first = path_for(&from, Format::Flac, &HashSet::new(), &mut Names::default());
     assert_eq!(
         first.file_name().unwrap().to_string_lossy(),
         from.file_stem().unwrap().to_string_lossy() + ".flac"
     );
     fs::write(&first, b"taken").unwrap();
-    let second = path_for(&from, Format::Flac, &HashSet::new());
+    let second = path_for(&from, Format::Flac, &HashSet::new(), &mut Names::default());
     assert!(second.to_string_lossy().ends_with(" 2.flac"), "{second:?}");
     let taken: HashSet<PathBuf> = [folded(&second)].into();
     assert!(
-        path_for(&from, Format::Flac, &taken)
+        path_for(&from, Format::Flac, &taken, &mut Names::default())
             .to_string_lossy()
             .ends_with(" 3.flac")
     );
@@ -778,10 +778,33 @@ fn a_new_name_never_takes_another_file_s() {
         from.with_file_name("take.wav"),
         from.with_file_name("TAKE.aiff"),
     );
-    let taken = [folded(&path_for(&lower, Format::Caf, &HashSet::new()))].into();
-    assert!(path_for(&upper, Format::Caf, &taken).ends_with("TAKE 2.caf"));
+    let taken = [folded(&path_for(
+        &lower,
+        Format::Caf,
+        &HashSet::new(),
+        &mut Names::default(),
+    ))]
+    .into();
+    assert!(path_for(&upper, Format::Caf, &taken, &mut Names::default()).ends_with("TAKE 2.caf"));
+    // Nor one on the disk written another way, where the disk takes the two
+    // for one.
+    let there = from.with_file_name("SÕLG-soundcheck.flac");
+    fs::write(&there, b"there").unwrap();
+    for name in ["sõlg-soundcheck.wav", "So\u{303}lg-soundcheck.wav"] {
+        let to = path_for(
+            &from.with_file_name(name),
+            Format::Flac,
+            &HashSet::new(),
+            &mut Names::default(),
+        );
+        assert!(!to.exists(), "{to:?}");
+    }
+    fs::remove_file(there).unwrap();
     // A WAV converted to WAV never becomes the original.
-    assert_ne!(path_for(&from, Format::Wav, &HashSet::new()), from);
+    assert_ne!(
+        path_for(&from, Format::Wav, &HashSet::new(), &mut Names::default()),
+        from
+    );
     let temp = temp_file("placing.tmp", b"new");
     let placed = place(&temp, &first).unwrap();
     assert_ne!(placed, first);

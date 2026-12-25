@@ -17,6 +17,7 @@ mod levels;
 #[cfg(target_os = "macos")]
 mod memory;
 mod meta;
+mod names;
 mod playback;
 mod probe;
 mod rename;

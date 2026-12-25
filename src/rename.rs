@@ -13,6 +13,7 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use regex::Regex;
 
 use crate::explorer::{is_audio, natural};
+use crate::names::Names;
 use crate::{meta, wav};
 
 /// A file the rules can rename, with what they may take from it.
@@ -670,26 +671,37 @@ pub fn plan(files: &[Candidate], chosen: &[bool], rules: &Rules) -> Vec<Option<P
         })
         .collect();
 
-    // Names compared as a disk that ignores case would.
+    // Names compared as a disk that ignores case would: each file's own, and
+    // its new one.
     let key = |path: &Path| path.to_string_lossy().to_lowercase();
-    // Only names that change count, so a file keeping its name is no
-    // duplicate of one renamed onto it; that one is refused below instead.
-    let mut targets: HashMap<String, usize> = HashMap::new();
-    for p in planned.iter().flatten().filter(|p| p.changes()) {
-        *targets.entry(key(&p.to)).or_default() += 1;
-    }
-    let leaving: HashSet<String> = planned
+    let keys: Vec<(String, String)> = planned
         .iter()
         .flatten()
-        .filter(|p| p.changes() && p.problem.is_none())
-        .map(|p| key(&p.from))
+        .map(|p| (key(&p.from), key(&p.to)))
         .collect();
-    for p in planned.iter_mut().flatten().filter(|p| p.problem.is_none()) {
-        if targets.get(&key(&p.to)).is_some_and(|&n| n > 1) {
+    // Only names that change count, so a file keeping its name is no
+    // duplicate of one renamed onto it; that one is refused below instead.
+    let mut targets: HashMap<&str, usize> = HashMap::new();
+    let mut leaving: HashSet<&str> = HashSet::new();
+    for (p, (from, to)) in planned.iter().flatten().zip(&keys) {
+        if p.changes() {
+            *targets.entry(to).or_default() += 1;
+            if p.problem.is_none() {
+                leaving.insert(from);
+            }
+        }
+    }
+    let mut names = Names::default();
+    for (p, (from, to)) in planned.iter_mut().flatten().zip(&keys) {
+        if p.problem.is_some() {
+            continue;
+        }
+        if targets.get(to.as_str()).is_some_and(|&n| n > 1) {
             p.problem = Some(Problem::Duplicate);
         } else if p.changes()
-            && key(&p.to) != key(&p.from)
-            && !leaving.contains(&key(&p.to))
+            && to != from
+            && !leaving.contains(to.as_str())
+            && names.may_have(&p.to)
             && fs::symlink_metadata(&p.to).is_ok()
         {
             p.problem = Some(Problem::Exists);
@@ -1649,6 +1661,19 @@ mod tests {
         };
         let planned = plan(&files[..1], &[true], &rules);
         assert_eq!(planned[0].as_ref().unwrap().problem, Some(Problem::Exists));
+        // Whether a name in another case is taken is the disk's to say.
+        let shouted = Rules {
+            name: NameRule {
+                mode: NameMode::Fixed,
+                fixed: "KEEP".into(),
+            },
+            ..Rules::default()
+        };
+        let planned = plan(&files[..1], &[true], &shouted);
+        assert_eq!(
+            planned[0].as_ref().unwrap().problem,
+            dir.join("KEEP.wav").exists().then_some(Problem::Exists)
+        );
         let planned = plan(&files, &[true, true], &rules);
         assert!(
             planned

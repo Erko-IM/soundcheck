@@ -34,6 +34,7 @@ use rubato::{Fft, FixedSync, Resampler};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Coding, Opened, Reader, Source};
+use crate::names::Names;
 use crate::wav::SampleKind;
 
 use carry::Carried;
@@ -535,10 +536,16 @@ pub fn folded(path: &Path) -> PathBuf {
 /// The path a conversion of `from` to `format` would take: the original's
 /// name with the new extension, numbered past any file already there, any
 /// in `taken`, which holds paths [`folded`], and the original itself.
-pub fn path_for(from: &Path, format: Format, taken: &HashSet<PathBuf>) -> PathBuf {
+pub fn path_for(
+    from: &Path,
+    format: Format,
+    taken: &HashSet<PathBuf>,
+    names: &mut Names,
+) -> PathBuf {
     let stem = from.file_stem().unwrap_or_default().to_string_lossy();
     let ext = format.extension();
-    let free = |p: &Path| p != from && !p.exists() && !taken.contains(&folded(p));
+    let mut free =
+        |p: &Path| p != from && !(names.may_have(p) && p.exists()) && !taken.contains(&folded(p));
     let first = from.with_file_name(format!("{stem}.{ext}"));
     if free(&first) {
         return first;
