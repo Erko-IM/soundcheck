@@ -330,6 +330,12 @@ enum Job {
         generation: u64,
         result: Result<Option<PathBuf>, String>,
     },
+    /// Of no generation: the files have their names whichever is open.
+    Renamed {
+        batch: rename_ui::Batch,
+        undo: bool,
+        result: Result<(), String>,
+    },
 }
 
 /// Stops a background job when dropped, so replacing a job's handle stops
@@ -610,6 +616,8 @@ pub struct App {
     edits: Option<Edits>,
     saved: Option<Edits>,
     saving: Option<Running>,
+    /// A bulk rename under way.
+    moving: Option<Running>,
     /// The spectrogram being saved as a PNG, where the last one went and
     /// when, and why the last one failed.
     exporting: Option<Running>,
@@ -764,6 +772,7 @@ impl App {
             edits: None,
             saved: None,
             saving: None,
+            moving: None,
             exporting: None,
             exported: None,
             export_error: None,
@@ -827,16 +836,19 @@ impl App {
         self.edits != self.saved
     }
 
-    /// `path` is the file open or loading, and not written to since.
+    /// `path` is the file open or loading, and not written to since but by
+    /// a save of its own.
     fn holds(&self, path: &Path) -> bool {
         self.file.as_deref() == Some(path)
-            && (self.loading.is_some() || (self.current.is_some() && self.written == written(path)))
+            && (self.loading.is_some()
+                || self.released.is_some()
+                || (self.current.is_some() && self.written == written(path)))
     }
 
     /// Opens `path`, once unsaved changes to the file open now are saved or
     /// let go.
     fn request_open(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.saving.is_some() {
+        if self.writing() {
             self.then = Some(Then::Open(path));
         } else if self.dirty() {
             self.asking = Some(Then::Open(path));
@@ -1106,13 +1118,24 @@ impl App {
         let (id, generation, spec, columns) =
             (self.jobs, self.generation, self.spec(), self.columns);
         let (running, cancel, progress) = Running::new(id);
-        if whole {
-            self.whole_job = Some(running);
-            self.whole_due = None;
+        let (job, due) = if whole {
+            (&mut self.whole_job, &mut self.whole_due)
         } else {
-            self.detail_job = Some(running);
-            self.detail_due = None;
+            (&mut self.detail_job, &mut self.detail_due)
+        };
+        *due = None;
+        // On its way to a new name, the file is analysed once it has it.
+        if self.moving.is_some()
+            && let Some(released) = &mut self.released
+        {
+            if whole {
+                released.whole = true;
+            } else {
+                released.detail = true;
+            }
+            return;
         }
+        *job = Some(running);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let run = || audio::analyse(&source, &info, spec, range, columns, &cancel, &progress);
@@ -1225,6 +1248,11 @@ impl App {
                         Err(e) => self.export_error = Some(format!("Not exported: {e}")),
                     }
                 }
+                Job::Renamed {
+                    batch,
+                    undo,
+                    result,
+                } => self.renamed(ctx, batch, undo, result),
                 // Superseded by a newer file or a newer analysis.
                 _ => {}
             }
@@ -1260,10 +1288,16 @@ impl App {
         }
     }
 
+    /// A save or a bulk rename is under way: no other file opens and the
+    /// window does not close until it is done.
+    fn writing(&self) -> bool {
+        self.saving.is_some() || self.moving.is_some()
+    }
+
     /// The file is being read or written: nothing in it is changed until
     /// that is done.
     fn held(&self) -> bool {
-        self.saving.is_some() || self.loading.is_some()
+        self.writing() || self.loading.is_some()
     }
 
     fn settings_changed(&mut self, ctx: &egui::Context) {
@@ -1437,7 +1471,7 @@ impl App {
 
     /// Closes the window, once unsaved changes are saved or let go.
     fn quit(&mut self, ctx: &egui::Context) {
-        if self.saving.is_some() {
+        if self.writing() {
             self.then = Some(Then::Quit);
         } else if self.dirty() {
             self.asking = Some(Then::Quit);
@@ -1475,7 +1509,7 @@ impl App {
         // A save puts its file where this one is, and a load reads on from
         // where it was.
         if self.held() {
-            self.rename_error = Some("Not renamed while the file is read or saved.".into());
+            self.rename_error = Some("Not renamed while files are read, saved or renamed.".into());
             return;
         }
         self.release();
@@ -1520,16 +1554,17 @@ impl App {
     }
 
     /// Renames the files of `batch` all at once, letting go of the one open
-    /// while it moves, as a single rename does.
+    /// while it moves, as a single rename does. On a thread of its own, as a
+    /// memory card takes seconds over thousands; [`renamed`](Self::renamed)
+    /// takes in how it went.
     fn bulk_rename(&mut self, ctx: &egui::Context, batch: rename_ui::Batch, undo: bool) {
         let open = self
             .file
             .as_ref()
-            .and_then(|f| batch.iter().find(|(from, _)| from == f))
-            .map(|(_, to)| to.clone());
-        let busy = if self.saving.is_some() {
-            Some("Nothing renamed while a save is under way.")
-        } else if open.is_some() && self.loading.is_some() {
+            .is_some_and(|f| batch.iter().any(|(from, _)| from == f));
+        let busy = if self.writing() {
+            Some("Nothing renamed while files are being saved or renamed.")
+        } else if open && self.loading.is_some() {
             Some("Nothing renamed: the file open is still loading.")
         } else {
             None
@@ -1538,14 +1573,53 @@ impl App {
             self.renamer.finished(batch, undo, Err(why.into()), ctx);
             return;
         }
-        if open.is_some() {
+        if open {
             self.release();
         }
-        let result = rename::execute(&batch);
-        if result.is_ok()
-            && let Some(new) = &open
-        {
-            self.moved(new);
+        self.renamer.started(batch.len());
+        let (running, _, progress) = Running::new(0);
+        self.moving = Some(running);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| rename::execute(&batch, &progress))
+                .unwrap_or_else(|_| {
+                    Err("Renaming crashed partway: look in the folder for which files have their new names.".into())
+                });
+            let _ = tx.send(Job::Renamed {
+                batch,
+                undo,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes in a bulk rename that is done: the file open and any waiting to
+    /// be opened are at their new names, and what waited goes ahead.
+    fn renamed(
+        &mut self,
+        ctx: &egui::Context,
+        batch: rename_ui::Batch,
+        undo: bool,
+        result: Result<(), String>,
+    ) {
+        self.moving = None;
+        if result.is_ok() {
+            let place = |path: &Path| {
+                let moved = batch.iter().find(|(from, _)| from == path);
+                moved.map(|(_, to)| to.clone())
+            };
+            if let Some(new) = self.file.as_deref().and_then(place) {
+                self.moved(&new);
+            }
+            for waiting in [&mut self.then, &mut self.asking].into_iter().flatten() {
+                if let Then::Open(path) = waiting
+                    && let Some(new) = place(path)
+                {
+                    *path = new;
+                }
+            }
+            self.converter.renamed(&batch, ctx);
         }
         let folders: HashSet<PathBuf> = batch
             .iter()
@@ -1554,10 +1628,15 @@ impl App {
         for folder in &folders {
             self.explorer.forget(folder);
         }
-        if open.is_some() {
-            self.reacquire(ctx);
-        }
+        self.reacquire(ctx);
         self.renamer.finished(batch, undo, result, ctx);
+        // A rename leaves unsaved changes unsaved, so what waited asks about
+        // them first.
+        match self.then.take() {
+            Some(Then::Open(path)) => self.request_open(ctx, path),
+            Some(Then::Quit) => self.quit(ctx),
+            None => {}
+        }
     }
 
     fn add_marker(&mut self) {
@@ -1841,7 +1920,7 @@ impl App {
         if self.player.is_some() {
             return true;
         }
-        let Some(current) = self.current.as_ref().filter(|_| self.saving.is_none()) else {
+        let Some(current) = self.current.as_ref().filter(|_| self.released.is_none()) else {
             return false;
         };
         match Player::new(
@@ -2340,9 +2419,12 @@ impl App {
                 ui.spinner();
                 ui.label(format!("{}%", loading.percent()));
             }
-            if let Some(saving) = &self.saving {
+            let under_way = [("Saving", &self.saving), ("Renaming", &self.moving)]
+                .into_iter()
+                .find_map(|(doing, job)| Some((doing, job.as_ref()?)));
+            if let Some((doing, job)) = under_way {
                 ui.spinner();
-                ui.label(format!("Saving {}%", saving.percent()));
+                ui.label(format!("{doing} {}%", job.percent()));
             } else if dirty {
                 ui.label(RichText::new("Unsaved changes").color(views::MARK));
                 save = ui.button("Save").on_hover_text("⌘S").clicked();
@@ -2697,8 +2779,10 @@ impl App {
             {
                 self.zoom_to_selection();
             }
-            let can_export =
-                has_file && self.settings.views.spectrogram && self.exporting.is_none();
+            let can_export = has_file
+                && self.settings.views.spectrogram
+                && self.exporting.is_none()
+                && self.released.is_none();
             if ui
                 .add_enabled(can_export, egui::Button::new("Export PNG"))
                 .on_hover_text("The spectrogram as it shows now, with its axes, at full detail: saved beside the recording")
@@ -3067,14 +3151,14 @@ impl App {
     fn convert_view(&mut self, ui: &mut egui::Ui) {
         Self::claim(ui);
         ui.add_space(4.0);
-        let (dirty, locked) = (self.dirty(), self.saving.is_some());
+        let (dirty, locked) = (self.dirty(), self.writing());
         self.converter.ui(ui, self.file.as_deref(), dirty, locked);
     }
 
     fn rename_view(&mut self, ui: &mut egui::Ui) {
         Self::claim(ui);
         ui.add_space(4.0);
-        let locked = self.saving.is_some();
+        let locked = self.writing();
         if let Some(request) = self.renamer.simple(ui, locked) {
             self.rename_request(ui.ctx(), request);
         }
@@ -3083,7 +3167,7 @@ impl App {
     /// The window with every rename rule, a window of its own where the
     /// system gives one.
     fn rename_window(&mut self, ctx: &egui::Context) {
-        let locked = self.saving.is_some();
+        let locked = self.writing();
         let (mut closed, mut asked) = (false, None);
         ctx.show_viewport_immediate(
             rename_viewport(),
@@ -3871,7 +3955,8 @@ impl App {
     /// Asks what to do with unsaved changes before opening another file or
     /// quitting.
     fn ask(&mut self, ctx: &egui::Context) {
-        let Some(then) = self.asking.clone() else {
+        // The window with every rename rule can start one with this asked.
+        let Some(then) = self.asking.clone().filter(|_| self.moving.is_none()) else {
             return;
         };
         let name = self
@@ -3930,7 +4015,8 @@ impl eframe::App for App {
         if self.settings.views.rename || self.rename_window {
             self.renamer.follow(self.explorer.root(), &ctx);
         }
-        if self.settings.views.convert || self.converter.busy() {
+        // A folder listed halfway through a rename has files under neither name.
+        if (self.settings.views.convert && self.moving.is_none()) || self.converter.busy() {
             let open = self.file.clone();
             let grown = self
                 .converter
@@ -3958,7 +4044,7 @@ impl eframe::App for App {
         self.update_probe();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
-            && (self.dirty() || self.saving.is_some())
+            && (self.dirty() || self.writing())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.quit(&ctx);
@@ -3971,6 +4057,7 @@ impl eframe::App for App {
             &self.whole_job,
             &self.detail_job,
             &self.saving,
+            &self.moving,
             &self.exporting,
         ];
         if busy.iter().any(|job| job.is_some()) || self.converter.busy() {
@@ -4252,7 +4339,13 @@ mod tests {
             loop {
                 drop(self.frame(Vec::new()));
                 let app = &self.app;
-                let jobs = [&app.loading, &app.whole_job, &app.detail_job, &app.saving];
+                let jobs = [
+                    &app.loading,
+                    &app.whole_job,
+                    &app.detail_job,
+                    &app.saving,
+                    &app.moving,
+                ];
                 let due = [app.whole_due, app.detail_due];
                 if jobs.iter().all(|j| j.is_none()) && due.iter().all(|d| d.is_none()) {
                     break;
@@ -4711,6 +4804,192 @@ mod tests {
         assert_eq!((&window.app.save_error, window.app.dirty()), (&None, false));
         window.app.rename_to(&ctx, "two");
         assert_eq!(window.app.file, Some(window.folder.join("two.wav")));
+    }
+
+    /// Starts renaming files of the window's folder and lets the window hear
+    /// that it is done only once the function given back is called.
+    fn rename_all(
+        window: &mut Headless,
+        names: &[(&str, &str)],
+    ) -> impl FnOnce(&mut Headless) + use<> {
+        let batch: rename_ui::Batch = names
+            .iter()
+            .map(|(from, to)| (window.folder.join(from), window.folder.join(to)))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let own = std::mem::replace(&mut window.app.tx, tx);
+        let ctx = window.ctx.clone();
+        window.app.bulk_rename(&ctx, batch, false);
+        window.app.tx = own;
+        assert!(window.app.moving.is_some());
+        let done = rx.recv().unwrap();
+        move |window| {
+            window.app.tx.send(done).unwrap();
+            window.settle();
+        }
+    }
+
+    #[test]
+    fn a_bulk_rename_takes_the_open_file_along_as_it_is() {
+        let files = [("one.wav", 2), ("two.wav", 1), ("three.wav", 1)];
+        let mut window = Headless::open("bulk", &files);
+        window.app.settings.views.rename = true;
+        window.app.view = 24_000.0..48_000.0;
+        window.app.cursor = Some(30_000);
+        window.app.selection = Some(26_000..40_000);
+        window.app.edits.as_mut().unwrap().bext[0] = "Dawn chorus".into();
+        let names = [("one.wav", "a one.wav"), ("two.wav", "a two.wav")];
+        let done = rename_all(&mut window, &names);
+
+        // The window goes on, and says what it is at.
+        assert_eq!(window.find("Renaming 100%").len(), 1);
+        assert_eq!(window.find("Renaming 2 files…").len(), 1);
+        // What a save holds back is held back.
+        let ctx = window.ctx.clone();
+        window.app.save(&ctx);
+        assert!(window.app.saving.is_none());
+        window.app.add_marker();
+        assert!(window.app.markers().is_empty());
+        window.app.rename_to(&ctx, "four");
+        assert!(window.app.rename_error.is_some());
+        assert!(!window.app.ensure_player(0));
+        let three = (window.folder.join("three.wav"), window.folder.join("b.wav"));
+        window.app.bulk_rename(&ctx, vec![three], false);
+        // Nothing reads the file while it is under neither name.
+        window.app.settings.fft = 512;
+        window.app.analyse(&ctx, true);
+        assert!(window.app.whole_job.is_none());
+        // A click on it in the list is no reason to open it again.
+        assert!(window.app.holds(&window.folder.join("one.wav")));
+
+        done(&mut window);
+        let one = window.folder.join("a one.wav");
+        assert_eq!(window.app.file.as_ref(), Some(&one));
+        assert_eq!(window.app.explorer.selected.as_ref(), Some(&one));
+        assert_eq!(window.app.view, 24_000.0..48_000.0);
+        assert_eq!(window.app.cursor, Some(30_000));
+        assert_eq!(window.app.selection, Some(26_000..40_000));
+        assert_eq!(window.app.whole.as_ref().unwrap().analysis.spec.fft, 512);
+        assert!(window.app.dirty() && window.app.released.is_none());
+        assert!(window.folder.join("three.wav").exists());
+        assert_eq!(window.find("2 files renamed").len(), 1);
+        window.app.save(&ctx);
+        window.settle();
+        assert_eq!((&window.app.save_error, window.app.dirty()), (&None, false));
+        let saved = audio::open(&one).unwrap();
+        assert!(format!("{:?}", saved.details.sections).contains("Dawn chorus"));
+        assert!(!window.folder.join("one.wav").exists());
+    }
+
+    #[test]
+    fn what_is_asked_for_during_a_bulk_rename_comes_after_it() {
+        let files = [("one.wav", 1), ("two.wav", 1), ("three.wav", 1)];
+        let mut window = Headless::open("bulk-waits", &files);
+        let ctx = window.ctx.clone();
+        // Names passed on: what was two.wav when it was clicked is three.wav.
+        let names = [("two.wav", "three.wav"), ("three.wav", "two.wav")];
+        let done = rename_all(&mut window, &names);
+        window.app.request_open(&ctx, window.folder.join("two.wav"));
+        drop(window.frame(Vec::new()));
+        assert_eq!(window.app.file, Some(window.folder.join("one.wav")));
+        done(&mut window);
+        assert_eq!(window.app.file, Some(window.folder.join("three.wav")));
+        assert!(window.app.current.is_some());
+
+        // Unsaved changes are asked about first, with the file's name then.
+        window.app.edits.as_mut().unwrap().bext[0] = "Dawn chorus".into();
+        let done = rename_all(&mut window, &[("one.wav", "four.wav")]);
+        window.app.request_open(&ctx, window.folder.join("one.wav"));
+        assert!(window.app.asking.is_none());
+        done(&mut window);
+        assert_eq!(window.app.file, Some(window.folder.join("three.wav")));
+        let four = window.folder.join("four.wav");
+        assert!(matches!(&window.app.asking, Some(Then::Open(path)) if *path == four));
+        // Asked already when another begins, it is answered after that one.
+        let done = rename_all(&mut window, &[("four.wav", "five.wav")]);
+        assert!(window.find("Don't save").is_empty());
+        done(&mut window);
+        let at = window.find("Don't save")[0].center();
+        window.click(at);
+        window.settle();
+        assert_eq!(window.app.file, Some(window.folder.join("five.wav")));
+
+        let done = rename_all(&mut window, &[("five.wav", "six.wav")]);
+        window.app.quit(&ctx);
+        drop(window.frame(Vec::new()));
+        assert!(!window.app.quitting);
+        done(&mut window);
+        assert!(window.app.quitting);
+        assert!(window.folder.join("six.wav").exists());
+    }
+
+    #[test]
+    fn a_bulk_rename_that_fails_leaves_the_open_file_as_it_was() {
+        let mut window = Headless::open("bulk-fails", &[("one.wav", 1), ("two.wav", 1)]);
+        window.app.settings.views.rename = true;
+        let ctx = window.ctx.clone();
+        let names = [("one.wav", "a.wav"), ("gone.wav", "b.wav")];
+        let done = rename_all(&mut window, &names);
+        window.app.request_open(&ctx, window.folder.join("one.wav"));
+        done(&mut window);
+        let one = window.folder.join("one.wav");
+        assert_eq!(window.app.file.as_ref(), Some(&one));
+        assert!(one.exists() && !window.folder.join("a.wav").exists());
+        assert!(window.app.current.is_some() && window.app.released.is_none());
+        assert!(window.app.moving.is_none() && window.app.error.is_none());
+        assert!(window.find("2 files renamed").is_empty());
+        window.app.edits.as_mut().unwrap().bext[0] = "Dawn chorus".into();
+        window.app.save(&ctx);
+        window.settle();
+        assert_eq!((&window.app.save_error, window.app.dirty()), (&None, false));
+    }
+
+    #[test]
+    fn a_bulk_rename_is_undone_from_the_window() {
+        let mut window = Headless::open("bulk-undo", &[("one.wav", 1), ("two.wav", 1)]);
+        window.app.settings.views.rename = true;
+        window.app.renamer.rules.add.prefix = "a ".into();
+        let names = |window: &Headless| {
+            let mut names: Vec<String> = std::fs::read_dir(&window.folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        window.wait_for("Rename 2", 1);
+        let at = window.find("Rename 2")[0].center();
+        window.click(at);
+        window.wait_for("2 files renamed", 1);
+        assert_eq!(names(&window), ["a one.wav", "a two.wav"]);
+        assert_eq!(window.app.file, Some(window.folder.join("a one.wav")));
+        let at = window.find("Undo")[0].center();
+        window.click(at);
+        window.wait_for("2 put back as they were", 1);
+        window.settle();
+        assert_eq!(names(&window), ["one.wav", "two.wav"]);
+        assert_eq!(window.app.file, Some(window.folder.join("one.wav")));
+    }
+
+    #[test]
+    fn files_that_swap_names_swap_what_the_list_says_of_them() {
+        let files = [("one.wav", 1), ("two.wav", 2), ("three.wav", 3)];
+        let mut window = Headless::open("bulk-swap", &files);
+        let beside = |window: &mut Headless, name: &str, said: &str| {
+            let row = window.find(name).into_iter().next_back();
+            let said = window.find(said);
+            row.is_some_and(|r| said.iter().any(|s| r.y_range().contains(s.center().y)))
+        };
+        window.wait_for("192 KB", 1);
+        window.wait_for("288 KB", 1);
+        assert!(beside(&mut window, "two.wav", "0:02"));
+        let names = [("two.wav", "three.wav"), ("three.wav", "two.wav")];
+        rename_all(&mut window, &names)(&mut window);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !beside(&mut window, "two.wav", "0:03") || !beside(&mut window, "three.wav", "0:02") {
+            assert!(Instant::now() < deadline, "the rows kept what they said");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]

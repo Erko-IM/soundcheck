@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -1235,14 +1236,17 @@ fn roman(mut n: u64) -> String {
 /// Renames each `from` to its `to`, all or none. Where a new name is taken
 /// as the batch starts, every file first takes a name no other has, then its
 /// new one, so names can swap and pass along a chain; if any step fails,
-/// every file done so far goes back.
-pub fn execute(renames: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+/// every file done so far goes back. `progress` gets how far it is, in
+/// thousandths.
+pub fn execute(renames: &[(PathBuf, PathBuf)], progress: &AtomicU32) -> Result<(), String> {
     let renames: Vec<&(PathBuf, PathBuf)> = renames.iter().filter(|(a, b)| a != b).collect();
     // Otherwise each goes straight to its new name, so soundcheck stopped
     // halfway leaves no file under a parking name.
     let taken = renames
         .iter()
         .any(|(_, to)| fs::symlink_metadata(to).is_ok());
+    let steps = renames.len() * if taken { 2 } else { 1 };
+    let step = |done: usize| progress.store((done * 1000 / steps) as u32, Ordering::Relaxed);
     let mut parked: Vec<PathBuf> = Vec::with_capacity(renames.len());
     for (i, (from, _)) in renames.iter().enumerate() {
         let place = if taken {
@@ -1251,7 +1255,12 @@ pub fn execute(renames: &[(PathBuf, PathBuf)]) -> Result<(), String> {
             Ok(from.clone())
         };
         match place {
-            Ok(temp) => parked.push(temp),
+            Ok(temp) => {
+                parked.push(temp);
+                if taken {
+                    step(i + 1);
+                }
+            }
             Err(e) => {
                 let back = unpark(&renames, &parked, 0);
                 return Err(failure(from, &e, back));
@@ -1271,6 +1280,7 @@ pub fn execute(renames: &[(PathBuf, PathBuf)]) -> Result<(), String> {
             back.extend(stuck);
             return Err(failure(&renames[i].0, &e, back));
         }
+        step(steps - renames.len() + i + 1);
     }
     Ok(())
 }
@@ -1740,7 +1750,9 @@ mod tests {
             (p("b.wav"), p("a.wav")),
             (p("c.wav"), p("d.wav")),
         ];
-        execute(&batch).unwrap();
+        let progress = AtomicU32::new(0);
+        execute(&batch, &progress).unwrap();
+        assert_eq!(progress.into_inner(), 1_000);
         assert_eq!(
             (read("a.wav"), read("d.wav")),
             ("B".to_owned(), "C".to_owned())
@@ -1755,7 +1767,7 @@ mod tests {
         );
         let undo: Vec<(PathBuf, PathBuf)> =
             batch.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-        execute(&undo).unwrap();
+        execute(&undo, &AtomicU32::new(0)).unwrap();
         assert_eq!(
             (read("a.wav"), read("b.wav"), read("c.wav")),
             ("A".to_owned(), "B".to_owned(), "C".to_owned())
@@ -1773,7 +1785,7 @@ mod tests {
         }
         // The second has no folder to go in.
         let batch = vec![(p("a.wav"), p("x.wav")), (p("b.wav"), p("none/y.wav"))];
-        let error = execute(&batch).unwrap_err();
+        let error = execute(&batch, &AtomicU32::new(0)).unwrap_err();
         assert!(error.starts_with("Nothing renamed"), "{error}");
         let mut names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1794,7 +1806,7 @@ mod tests {
         let p = |n: &str| dir.join(n);
         // The second rename would land on a file outside the batch.
         let batch = vec![(p("a.wav"), p("x.wav")), (p("b.wav"), p("taken.wav"))];
-        let error = execute(&batch).unwrap_err();
+        let error = execute(&batch, &AtomicU32::new(0)).unwrap_err();
         assert!(error.starts_with("Nothing renamed"), "{error}");
         for name in ["a.wav", "b.wav", "taken.wav"] {
             assert_eq!(std::fs::read_to_string(p(name)).unwrap(), name);

@@ -128,6 +128,13 @@ impl Renamer {
         });
     }
 
+    /// Says that `count` files are being renamed, until
+    /// [`finished`](Self::finished) says how it went.
+    pub fn started(&mut self, count: usize) {
+        let files = if count == 1 { "file" } else { "files" };
+        self.message = Some((format!("Renaming {count} {files}…"), false));
+    }
+
     /// Says how the batch the window was asked for went.
     pub fn finished(
         &mut self,

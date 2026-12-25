@@ -245,6 +245,21 @@ impl Converter {
         std::mem::take(&mut self.replaced)
     }
 
+    /// Follows files to their new names, each chosen or not as it was, and
+    /// reads the folder again.
+    pub fn renamed(&mut self, batch: &[(PathBuf, PathBuf)], ctx: &egui::Context) {
+        let moved: HashMap<&Path, &PathBuf> = batch
+            .iter()
+            .map(|(from, to)| (from.as_path(), to))
+            .collect();
+        for entry in &mut self.files {
+            if let Some(to) = moved.get(entry.path.as_path()) {
+                entry.path = PathBuf::clone(to);
+            }
+        }
+        self.refresh(ctx);
+    }
+
     /// Reads the folder again.
     fn refresh(&mut self, ctx: &egui::Context) {
         self.listing += 1;
@@ -572,7 +587,7 @@ impl Converter {
                         .iter()
                         .any(|(path, plan)| plan.is_ok() && Some(path.as_path()) == open);
                 let why = if locked {
-                    Some("Not while a save is under way")
+                    Some("Not while files are being saved or renamed")
                 } else if replacing_unsaved {
                     Some("Save or undo the file open's metadata changes first: replacing it would lose them")
                 } else if ready == 0 {
@@ -1261,5 +1276,33 @@ mod tests {
             std::fs::remove_file(original).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_renamed_stay_chosen_or_not_as_they_were() {
+        let name = format!("soundcheck-converter-renamed-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.wav", "b.wav", "c.wav"] {
+            wav(&folder.join(name), 0.5, false);
+        }
+        let ctx = egui::Context::default();
+        let mut converter = Converter::default();
+        until(&ctx, &mut converter, &folder, |c| c.files.len() == 3);
+        converter.chosen[1] = false;
+        let batch = [("a.wav", "x.wav"), ("b.wav", "y.wav")]
+            .map(|(from, to)| (folder.join(from), folder.join(to)));
+        for (from, to) in &batch {
+            std::fs::rename(from, to).unwrap();
+        }
+        converter.renamed(&batch, &ctx);
+        until(&ctx, &mut converter, &folder, |c| !c.reading);
+        let listed: Vec<_> = std::iter::zip(&converter.files, &converter.chosen)
+            .map(|(e, chosen)| (e.path.clone(), *chosen))
+            .collect();
+        let expected = [("c.wav", true), ("x.wav", true), ("y.wav", false)];
+        assert_eq!(listed, expected.map(|(name, on)| (folder.join(name), on)));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
