@@ -66,8 +66,10 @@ type LevelOf = (PathBuf, u32);
 type UnderWay = Arc<Mutex<Vec<(PathBuf, Arc<AtomicU32>)>>>;
 
 /// What a plan was made from: the setup, the file open, the folder's
-/// listing, the choice, and how many results were in.
-type Planned = (Setup, Option<PathBuf>, u64, Vec<bool>, usize);
+/// listing, and the choice. Files made since change nothing in it: the ones
+/// still to come go by the names planned for them, and once the last is made
+/// the folder is listed again.
+type Planned = (Setup, Option<PathBuf>, u64, Vec<bool>);
 
 /// A conversion under way.
 struct Job {
@@ -349,7 +351,6 @@ impl Converter {
             self.open.as_ref().map(|e| e.path.clone()),
             self.listing,
             self.chosen.clone(),
-            self.results.len(),
         );
         if self.planned_from.as_ref() == Some(&key) {
             return;
@@ -661,38 +662,36 @@ impl Converter {
 
     /// The folder's files, a box to choose each, and what each becomes.
     fn list_folder(&mut self, ui: &mut Ui, busy: bool) {
-        let plans: HashMap<PathBuf, &Result<Plan, String>> = self
-            .rows
-            .iter()
-            .map(|(p, plan)| (p.clone(), plan))
-            .collect();
-        let texts: Vec<RowText> = self
-            .files
-            .iter()
-            .map(|e| match plans.get(&e.path) {
-                Some(plan) => self.row_text(&e.path, plan),
-                None => RowText {
-                    from: file_name(&e.path),
-                    to: String::new(),
-                    note: e.header.as_ref().err().cloned().unwrap_or_default(),
-                    color: Color32::from_gray(110),
-                    note_color: Color32::from_gray(90),
-                },
-            })
-            .collect();
+        // The rows are the files' that were chosen when planned, in order.
+        let planned = self.planned_from.as_ref().map_or(&[][..], |from| &from.3);
+        let mut chosen = std::mem::take(&mut self.chosen);
         let height = 2.0 * ui.spacing().interact_size.y;
-        let chosen = &mut self.chosen;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             height,
-            texts.len(),
+            self.files.len(),
             |ui, range| {
+                let before = planned.iter().take(range.start).filter(|c| **c).count();
+                let mut rows = self.rows.iter().skip(before);
                 for i in range {
+                    let e = &self.files[i];
+                    let row = planned.get(i).is_some_and(|c| *c).then(|| rows.next());
+                    let text = match row.flatten() {
+                        Some((path, plan)) => self.row_text(path, plan),
+                        None => RowText {
+                            from: file_name(&e.path),
+                            to: String::new(),
+                            note: e.header.as_ref().err().cloned().unwrap_or_default(),
+                            color: Color32::from_gray(110),
+                            note_color: Color32::from_gray(90),
+                        },
+                    };
                     let choose = chosen.get_mut(i).filter(|_| !busy);
-                    draw_row(ui, Some(choose), &texts[i]);
+                    draw_row(ui, Some(choose), &text);
                 }
             },
         );
+        self.chosen = chosen;
     }
 
     /// What a row says: the file, what it becomes, and the notes or the
@@ -1042,6 +1041,145 @@ mod tests {
             .map(|(e, _)| file_name(&e.path))
             .collect();
         assert_eq!(chosen, ["a.wav", "b.wav", "loud.wav"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The words on screen, in the order drawn, once the wheel has turned
+    /// `scroll` over a window a few rows tall.
+    fn words(converter: &mut Converter, folder: &Path, scroll: f32) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(500.0, 420.0));
+        let mut output = egui::FullOutput::default();
+        for (frame, delta) in [0.0, scroll].into_iter().chain([0.0; 60]).enumerate() {
+            let events = vec![
+                egui::Event::PointerMoved(egui::pos2(250.0, 380.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -delta),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let input = egui::RawInput {
+                screen_rect: Some(window),
+                time: Some(frame as f64 / 60.0),
+                events,
+                ..egui::RawInput::default()
+            };
+            output = ctx.run_ui(input, |ui| {
+                converter.follow(Some(folder), None, ui.ctx());
+                converter.ui(ui, None, false, false);
+            });
+            output.textures_delta.clear();
+        }
+        let mut words = Vec::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                words.push(text.galley.job.text.clone());
+            }
+        }
+        words
+    }
+
+    #[test]
+    fn each_file_listed_shows_what_it_becomes() {
+        let dir =
+            std::env::temp_dir().join(format!("soundcheck-convert-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..40 {
+            wav(&dir.join(format!("take {i:02}.wav")), 0.5, false);
+        }
+        let ctx = egui::Context::default();
+        let mut converter = Converter {
+            setup: Setup {
+                target: Target {
+                    format: Format::Flac,
+                    ..Target::default()
+                },
+                folder: true,
+                replace: false,
+            },
+            ..Converter::default()
+        };
+        until(&ctx, &mut converter, &dir, |c| {
+            !c.reading && c.files.len() == 40
+        });
+        // Rows left out of the plan, on screen and above it.
+        for i in [1, 4, 7, 20, 25, 31] {
+            converter.chosen[i] = false;
+        }
+        for (scroll, first) in [(0.0, "take 00.wav"), (900.0, "take 2")] {
+            let words = words(&mut converter, &dir, scroll);
+            let names: Vec<&String> = words.iter().filter(|w| w.starts_with("take ")).collect();
+            assert!(names.len() > 6, "{words:?}");
+            let mut above: Option<usize> = None;
+            let mut left = names.iter().peekable();
+            if scroll == 0.0 {
+                assert_eq!(names[0], first);
+            } else {
+                assert!(names.iter().any(|n| n.starts_with(first)), "{names:?}");
+                assert!(!names.iter().any(|n| *n == "take 00.wav"), "{names:?}");
+            }
+            while let Some(from) = left.next() {
+                assert!(from.ends_with(".wav"), "{from} is no original: {names:?}");
+                let i: usize = from[5..7].parse().unwrap();
+                assert!(above.is_none_or(|a| i == a + 1), "{names:?}");
+                above = Some(i);
+                let to = left.next_if(|n| n.ends_with(".flac"));
+                let becomes = converter.chosen[i].then(|| from.replace(".wav", ".flac"));
+                assert_eq!(to.map(|n| n.to_string()), becomes, "{from}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_waiting_its_turn_shows_the_name_it_will_get() {
+        let dir =
+            std::env::temp_dir().join(format!("soundcheck-convert-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        wav(&dir.join("a.WAV"), 0.5, false);
+        std::fs::copy(dir.join("a.WAV"), dir.join("a.wave")).unwrap();
+        let ctx = egui::Context::default();
+        let mut converter = Converter {
+            setup: Setup {
+                target: Target {
+                    format: Format::Flac,
+                    ..Target::default()
+                },
+                folder: true,
+                replace: false,
+            },
+            ..Converter::default()
+        };
+        until(&ctx, &mut converter, &dir, |c| {
+            !c.reading && c.files.len() == 2
+        });
+        let planned: Vec<PathBuf> = converter
+            .rows
+            .iter()
+            .map(|(_, plan)| plan.as_ref().unwrap().to.clone())
+            .collect();
+        assert_eq!(planned, [dir.join("a.flac"), dir.join("a 2.flac")]);
+        // The first is made, and the second still waits.
+        let (tx, done) = mpsc::channel();
+        converter.job = Some(Job {
+            cancel: Arc::new(AtomicBool::new(false)),
+            done,
+            total: 2,
+            finished: 0,
+            under_way: Arc::default(),
+            workers: Vec::new(),
+            replaces: false,
+        });
+        std::fs::write(&planned[0], b"made").unwrap();
+        tx.send((converter.files[0].path.clone(), Ok(planned[0].clone())))
+            .unwrap();
+        until(&ctx, &mut converter, &dir, |c| c.results.len() == 1);
+        let (path, plan) = &converter.rows[1];
+        assert_eq!(converter.row_text(path, plan).to, "a 2.flac");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
