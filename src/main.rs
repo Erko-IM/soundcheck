@@ -48,6 +48,8 @@ fn main() -> eframe::Result {
             .with_inner_size([1440.0, 880.0])
             .with_min_inner_size([900.0, 520.0])
             .with_icon(window_icon()),
+        #[cfg(windows)]
+        wgpu_options: graphics(),
         ..Default::default()
     };
     eframe::run_native(
@@ -55,6 +57,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc, initial, inbox)))),
     )
+}
+
+/// Direct3D 12, which every Windows it runs on has, or Vulkan, and not OpenGL:
+/// for that wgpu 30 opens a hidden window that never answers, and Windows asks
+/// every window once the keyboard changes its language, so the app would hang.
+#[cfg(windows)]
+fn graphics() -> eframe::WgpuConfiguration {
+    let mut options = eframe::NativeOptions::default().wgpu_options;
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut options.wgpu_setup {
+        let backends = &mut new.instance_descriptor.backends;
+        backends.remove(eframe::wgpu::Backends::GL);
+    }
+    options
 }
 
 /// Empty on a Mac, where the Dock shows the app bundle's icon: that keeps
