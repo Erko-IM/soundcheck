@@ -307,11 +307,12 @@ install: linux
 
 # The lints and tests on Linux. Under root, as in a Mac's container, the tests
 # run as an ordinary user, whom a folder shut to everyone keeps out.
+# Cargo builds the program along with them, which is none of them.
 ci.test.linux: rust
 	$(CARGO_BIN)cargo clippy --all-targets --locked -- -D warnings
 ifeq ($(shell id -u),0)
 	@built=$$($(CARGO_BIN)cargo test --locked --no-run --message-format=json) || exit 1; \
-	tests=$$(printf '%s\n' "$$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); \
+	tests=$$(printf '%s\n' "$$built" | sed -n '/"overflow_checks":[a-z]*,"test":true/s/.*"executable":"\([^"]*\)".*/\1/p'); \
 	test -n "$$tests" || { echo "no tests were built" >&2; exit 1; }; \
 	for t in $$tests; do su nobody -s /bin/sh -c "$$t" || exit 1; done
 else

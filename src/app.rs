@@ -32,6 +32,7 @@ use crate::rename;
 use crate::rename_ui::{self, Renamer, Request};
 use crate::save;
 use crate::spectrogram::{self, Analysis, Channels, HIGHEST_HZ, Spec, Target, View};
+use crate::times;
 use crate::views::{self, AreaStyle, MarkerAction, Meters, Span};
 use crate::wav::Marker;
 
@@ -652,6 +653,8 @@ pub struct App {
     rename_window: bool,
     /// The window setting how areas look is open.
     area_window: bool,
+    /// Opened by `--start`, which leaves the settings as they are.
+    timed: bool,
     /// Channels muted in playback, to hear the others alone. Kept from file
     /// to file, not from one run to the next.
     mute: Vec<bool>,
@@ -725,6 +728,7 @@ fn double_click_delay() -> f64 {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>, inbox: Inbox) -> Self {
+        times::step("ready for windows");
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         cc.egui_ctx
             .options_mut(|o| o.input_options.max_double_click_delay = double_click_delay());
@@ -794,6 +798,7 @@ impl App {
             converter: Converter::default(),
             rename_window: false,
             area_window: false,
+            timed: times::on(),
             mute: Vec::new(),
             regions: Vec::new(),
             drawing: None,
@@ -1154,6 +1159,30 @@ impl App {
             });
             ctx.request_repaint();
         });
+    }
+
+    /// Notes for `--start` what the frame has in it, and closes the window
+    /// once the graphics card has drawn one with all there is.
+    fn time(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+        const ALL: &str = "all of the file";
+        const CARD: &str = "drawn by the graphics card";
+        if self.current.is_some() {
+            times::in_frame("the file, its spectrogram yet to come");
+        }
+        let busy = [&self.loading, &self.whole_job, &self.detail_job];
+        let none = busy.iter().all(|job| job.is_none());
+        if none && (self.whole.is_some() || self.error.is_some() || self.file.is_none()) {
+            times::in_frame(ALL);
+        }
+        if frame.wgpu_render_state().is_some() {
+            times::step("the graphics card set up");
+            times::in_frame(CARD);
+        }
+        if times::done(ALL) && times::done(CARD) {
+            times::say();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        ctx.request_repaint();
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -4022,8 +4051,16 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.cumulative_pass_nr() == 0 {
+            // Only once drawn does a panel know how high it is: the first time
+            // is for that alone, and what is seen is the one after it.
+            ctx.request_discard("the panels have their sizes");
+        } else if ctx.current_pass_index() == 0 {
+            // The frame before is in the window by now.
+            times::drawn();
+        }
         if let Some(path) = self.inbox.latest() {
             self.open_external(&ctx, path);
         }
@@ -4165,9 +4202,15 @@ impl eframe::App for App {
             self.area_window(&ctx);
         }
         self.ask(&ctx);
+        if times::on() {
+            self.time(&ctx, frame);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.timed {
+            return;
+        }
         self.settings.folder = self.explorer.root().map(Path::to_owned);
         self.settings.convert = self.converter.setup;
         self.settings.columns = self.columns;
@@ -4375,6 +4418,10 @@ mod tests {
 
         /// Where `text` is painted, the highest place first.
         fn find(&mut self, text: &str) -> Vec<Rect> {
+            Self::places(&self.frame(Vec::new()), text)
+        }
+
+        fn places(output: &egui::FullOutput, text: &str) -> Vec<Rect> {
             fn look(shape: &egui::Shape, text: &str, found: &mut Vec<Rect>) {
                 match shape {
                     egui::Shape::Text(t) if t.galley.text() == text => {
@@ -4385,7 +4432,7 @@ mod tests {
                 }
             }
             let mut found = Vec::new();
-            for clipped in self.frame(Vec::new()).shapes {
+            for clipped in &output.shapes {
                 look(&clipped.shape, text, &mut found);
             }
             found.sort_by(|a, b| a.top().total_cmp(&b.top()));
@@ -4440,6 +4487,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn the_first_frame_has_everything_in_its_place() {
+        let mut window = Headless::open("first", &[("a.wav", 1)]);
+        let settled = ["Play", "Gain", "FFT", "Spectrum"].map(|text| window.find(text));
+        assert!(settled.iter().all(|places| !places.is_empty()));
+        // The same app in a window that has never drawn anything.
+        window.ctx = egui::Context::default();
+        let first = ["Play", "Gain", "FFT", "Spectrum"];
+        let output = window.frame(Vec::new());
+        assert_eq!(first.map(|text| Headless::places(&output, text)), settled);
     }
 
     #[test]

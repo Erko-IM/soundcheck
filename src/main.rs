@@ -12,6 +12,8 @@ mod explorer;
 mod export;
 mod facts;
 mod finder;
+#[cfg(windows)]
+mod first;
 mod flac;
 mod levels;
 #[cfg(target_os = "macos")]
@@ -20,26 +22,31 @@ mod meta;
 mod names;
 mod playback;
 mod probe;
+#[cfg(any(windows, test))]
+mod raster;
 mod rename;
 mod rename_ui;
 mod save;
 mod search;
 mod spectrogram;
 mod tags;
+mod times;
 mod views;
 mod wav;
-
-use eframe::egui;
 
 #[cfg(target_os = "macos")]
 #[global_allocator]
 static MEMORY: memory::Allocator = memory::Allocator;
 
 fn main() -> eframe::Result {
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments.next_if(|first| first == "--start").is_some() {
+        times::begin();
+    }
     // A path typed in a terminal goes by the folder the terminal is in, and
     // the explorer needs the folders above it too.
-    let initial = std::env::args_os()
-        .nth(1)
+    let initial = arguments
+        .next()
         .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
     let inbox = finder::Inbox::new();
     let options = eframe::NativeOptions {
@@ -47,16 +54,28 @@ fn main() -> eframe::Result {
             .with_title("soundcheck")
             .with_inner_size([1440.0, 880.0])
             .with_min_inner_size([900.0, 520.0])
+            // Windows takes long to have keys go to a new window, so `first`
+            // sees to that once there is something in it.
+            .with_active(!cfg!(windows))
             .with_icon(window_icon()),
+        #[cfg(windows)]
+        stopgap: Some(Box::new(first::Look::default())),
         #[cfg(windows)]
         wgpu_options: graphics(),
         ..Default::default()
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "soundcheck",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc, initial, inbox)))),
-    )
+    );
+    #[cfg(windows)]
+    if let Err(e) = &ran
+        && !times::on()
+    {
+        first::tell(&e.to_string());
+    }
+    ran
 }
 
 /// Direct3D 12, which every Windows it runs on has, or Vulkan, and not OpenGL:

@@ -52,7 +52,31 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# eframe sets up the graphics card before it makes the app and shows the window,
+# which on Windows takes longer than all else about a start. This is 0.38.1 with
+# the app made first, so that reading a file starts right away, and on Windows
+# with a window that `first` draws in until the card, set up on another thread,
+# is ready to.
+#
+# winit has a new window on Windows wait for what nobody has asked for yet: what
+# is on each key of the keyboard, Explorer's taskbar and files being dropped on
+# it. This is 0.30.13 with all of that once the window is there, with one that
+# opens maximized shown without being the active one, and with a window that the
+# thread setting up the graphics card may ask for its handle.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
+winit = { path = "vendor/winit" }
 
 # Unoptimised FFT and sample decoding are too slow to use even while
 # debugging, so dependencies are always optimised and our own code gets
