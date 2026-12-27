@@ -857,6 +857,30 @@ fn files_tagged_by_other_programs_convert_to_every_format_with_every_value() {
 }
 
 #[test]
+fn vorbis_comments_end_with_the_last_of_them() {
+    let from = tagged_wav("comments.wav", 48_000, 1, Kind::Int(16), 0.5);
+    let flac = run(&from, &target(Format::Flac));
+    let file = fs::read(&flac).unwrap();
+    let mut at = 4;
+    let comments = loop {
+        let size = u32::from_be_bytes([0, file[at + 1], file[at + 2], file[at + 3]]);
+        let body = at + 4..at + 4 + size as usize;
+        if file[at] & 0x7F == 4 {
+            break &file[body];
+        }
+        assert_eq!(file[at] & 0x80, 0, "no comments");
+        at = body.end;
+    };
+    assert_ne!(comments.last(), Some(&0));
+    let ogg = run(&from, &target(Format::Ogg));
+    // Where there is no picture to end them, a bit set does in Vorbis.
+    assert_eq!(vorbis::packets(&ogg).unwrap().headers[1].last(), Some(&1));
+    for p in [&from, &flac, &ogg] {
+        fs::remove_file(p).unwrap();
+    }
+}
+
+#[test]
 fn two_tags_disagreeing_on_a_field_keep_both_values() {
     use lofty::ape::{ApeItem, ApeTag};
     use lofty::tag::ItemValue;

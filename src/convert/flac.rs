@@ -13,7 +13,6 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use lofty::config::WriteOptions;
 use lofty::picture::PictureInformation;
 use lofty::tag::TagExt;
 use rayon::prelude::*;
@@ -22,6 +21,7 @@ use super::carry::{self, Carried, Riff};
 use super::md5::Md5;
 use super::{Encode, Frames, Sample, Spec, pcm};
 use crate::flac::{crc8, crc16};
+use crate::tags;
 
 /// Frames a block, as libFLAC takes by default.
 const BLOCK: usize = 4096;
@@ -882,7 +882,7 @@ impl Writer {
         comments.set_vendor(format!("soundcheck {}", env!("CARGO_PKG_VERSION")));
         let mut body = Vec::new();
         comments
-            .dump_to(&mut body, WriteOptions::default())
+            .dump_to(&mut body, tags::unpadded())
             .map_err(|e| format!("the Vorbis comments cannot be written: {e}"))?;
         head.extend_from_slice(&block_header(false, 4, body.len()));
         head.extend_from_slice(&body);

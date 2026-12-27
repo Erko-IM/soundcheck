@@ -3136,7 +3136,7 @@ impl App {
         let set: Vec<&str> = shown.iter().map(|(id, _)| *id).collect();
         let share = height / shown.len() as f32;
         for &(id, view) in shown[1..].iter().rev() {
-            egui::Panel::bottom(egui::Id::new((id, &set)))
+            egui::Panel::bottom(egui::Id::unique((id, &set)))
                 .frame(egui::Frame::NONE)
                 .resizable(true)
                 .default_size(share)
@@ -3224,7 +3224,11 @@ impl App {
         self.fit_to(plot.width() * ppp, lane * ppp);
         self.refresh_textures(ui.ctx());
         let Some(current) = &self.current else { return };
-        let response = ui.interact(plot, ui.id().with("spectrogram"), Sense::click_and_drag());
+        let response = ui.interact(
+            plot,
+            ui.scope_id().with("spectrogram"),
+            Sense::click_and_drag(),
+        );
         let painter = ui.painter_at(area);
         let span = Span::new(plot, &self.view);
         let (rate, scale) = (self.rate(), self.hz_scale());
@@ -3321,7 +3325,11 @@ impl App {
             return;
         }
         let Some(current) = &self.current else { return };
-        let response = ui.interact(plot, ui.id().with("waveform"), Sense::click_and_drag());
+        let response = ui.interact(
+            plot,
+            ui.scope_id().with("waveform"),
+            Sense::click_and_drag(),
+        );
         let painter = ui.painter_at(area);
         let span = Span::new(plot, &self.view);
         let channels = usize::from(current.info.channels);
@@ -3430,7 +3438,11 @@ impl App {
         let frames = self.frames();
         let mut go = None;
         for (id, tab) in tabs {
-            let response = ui.interact(tab, ui.id().with(("marker", id)), Sense::click_and_drag());
+            let response = ui.interact(
+                tab,
+                ui.scope_id().with(("marker", id)),
+                Sense::click_and_drag(),
+            );
             if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
@@ -3652,7 +3664,11 @@ impl App {
             return;
         }
         let Some(current) = &self.current else { return };
-        let response = ui.interact(plot, ui.id().with("overview"), Sense::click_and_drag());
+        let response = ui.interact(
+            plot,
+            ui.scope_id().with("overview"),
+            Sense::click_and_drag(),
+        );
         self.controls.push((Control::Overview, plot));
         let painter = ui.painter_at(area);
         let frames = current.info.frames as f64;
@@ -3849,7 +3865,7 @@ impl App {
         if plot.width() < 20.0 || plot.height() < 20.0 {
             return;
         }
-        let response = ui.interact(plot, ui.id().with("spectrum"), Sense::hover());
+        let response = ui.interact(plot, ui.scope_id().with("spectrum"), Sense::hover());
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
@@ -3965,7 +3981,7 @@ impl App {
             .and_then(Path::file_name)
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let mut answer = None;
-        let modal = egui::Modal::new(egui::Id::new("unsaved")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading("Unsaved changes");
             ui.add_space(4.0);
@@ -4257,9 +4273,10 @@ mod tests {
                         .get_mut(id)
                         .expect("only an image there changes in part");
                     let (width, across) = (old.width(), new.width());
-                    let lines = new.pixels.chunks_exact(across).enumerate();
+                    let lines = new.pixels().chunks_exact(across).enumerate();
                     for (row, line) in lines {
-                        old.pixels[(top + row) * width + left..][..across].copy_from_slice(line);
+                        old.pixels_mut()[(top + row) * width + left..][..across]
+                            .copy_from_slice(line);
                     }
                 }
             }

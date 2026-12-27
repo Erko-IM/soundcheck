@@ -608,7 +608,7 @@ pub fn peak(path: &Path, rate: u32, cancel: &AtomicBool) -> Result<f32, String> 
 /// The gain that brings a file peaking at `peak` down to full scale, as
 /// whole numbers need, or `None` when it fits as it is.
 pub fn fit(peak: f32) -> Option<f32> {
-    (peak > 1.0).then(|| 1.0 / peak)
+    (peak > 1.0).then_some(1.0 / peak)
 }
 
 pub fn decibels(gain: f32) -> String {

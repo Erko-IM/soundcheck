@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, Label, Pos2, Rect, RichText, Sense, Shape, Stroke, TextStyle, TextWrapMode,
-    Vec2, WidgetInfo, WidgetText, WidgetType,
+    Vec2, WidgetInfo, WidgetText,
 };
 use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
@@ -799,7 +799,7 @@ impl Explorer {
                 }
             }
         });
-        self.scrolled = (output.state.offset.y, output.inner_rect.height());
+        self.scrolled = (output.state.clamped_offset().y, output.inner_rect.height());
         self.follow = false;
     }
 
@@ -928,7 +928,7 @@ impl Explorer {
                 }
             }
         });
-        self.scrolled = (output.state.offset.y, output.inner_rect.height());
+        self.scrolled = (output.state.clamped_offset().y, output.inner_rect.height());
         self.follow = false;
         self.facts.ask(unlooked, ui.ctx());
 
@@ -1058,8 +1058,7 @@ fn result_row(
     let name = &found.entry.name;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
+    response.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, name));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -1141,8 +1140,7 @@ fn draw_row(
 ) -> (egui::Response, bool) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
+    response.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, name));
     if !ui.is_rect_visible(rect) {
         return (response, false);
     }
@@ -1205,6 +1203,7 @@ mod tests {
     #[test]
     fn a_swipe_right_counts_once_and_scrolling_never() {
         let wheel = |phase, x: f32, y: f32| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Trackpad,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(x, y),
             phase,
@@ -1254,6 +1253,7 @@ mod tests {
         }
         // A mouse wheel's notches are no swipe, however far they go.
         let notches = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: Vec2::new(500.0, 0.0),
             phase: Move,

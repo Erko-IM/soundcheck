@@ -336,7 +336,7 @@ impl<'a> Fonts<'a> {
                 .font_data
                 .get(name)
                 .ok_or_else(|| format!("the {name} font is missing"))?;
-            FontRef::try_from_slice_and_index(&data.font, data.index)
+            FontRef::try_from_slice_and_index(data.font.as_ref().as_ref(), data.index)
                 .map_err(|e| format!("the {name} font cannot be read: {e}"))
         };
         Ok(Self {
@@ -370,9 +370,9 @@ impl Canvas {
     }
 
     fn image(&mut self, left: usize, top: usize, image: &ColorImage) {
-        let [w, h] = image.size;
+        let [w, h] = image.resolution();
         for row in 0..h.min(self.height.saturating_sub(top)) {
-            let from = &image.pixels[row * w..][..w.min(self.width.saturating_sub(left))];
+            let from = &image.pixels()[row * w..][..w.min(self.width.saturating_sub(left))];
             let at = ((top + row) * self.width + left) * 3;
             for (i, c) in from.iter().enumerate() {
                 self.pixels[at + i * 3..at + i * 3 + 3].copy_from_slice(&[c.r(), c.g(), c.b()]);

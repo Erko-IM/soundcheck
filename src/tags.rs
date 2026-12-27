@@ -593,8 +593,12 @@ pub fn write(path: &Path, changed: &[(Block, Block)]) -> Result<(), String> {
                     _ => return Err("this kind of file takes no Vorbis comments".into()),
                 };
                 apply_vorbis(&mut tag, saved, edited)?;
-                tag.save_to_path(path, WriteOptions::default())
-                    .map_err(written)?;
+                // A FLAC keeps its padding in a block of its own.
+                let options = match file_type {
+                    FileType::Flac => WriteOptions::default(),
+                    _ => unpadded(),
+                };
+                tag.save_to_path(path, options).map_err(written)?;
             }
             Kind::Mp4 => {
                 let mut tag = Mp4File::read_from(&mut file, options())
@@ -665,7 +669,7 @@ pub fn flac_head(path: &Path, changed: &[(Block, Block)]) -> Result<Option<FlacH
         tag.remove_picture(among);
     }
     let mut comments = Vec::new();
-    tag.dump_to(&mut comments, WriteOptions::default())
+    tag.dump_to(&mut comments, unpadded())
         .map_err(|e| format!("its tags cannot be written: {e}"))?;
     if comments.len() > FLAC_BLOCK_MAX {
         return Err("a FLAC file holds at most 16 MB of tags".into());
@@ -757,6 +761,12 @@ pub fn matches(back: Option<&Block>, edited: &Block) -> bool {
         Some(back) => sorted(back) == sorted(edited),
         None => edited.fields.is_empty() && edited.other.is_empty(),
     }
+}
+
+/// For Vorbis comments, after which lofty puts zeros where it isn't told not
+/// to: a kilobyte of them, up to the end of a 64 KB page.
+pub fn unpadded() -> WriteOptions {
+    WriteOptions::default().preferred_padding(0)
 }
 
 fn id3_options(v3: bool) -> WriteOptions {

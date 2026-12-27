@@ -880,7 +880,7 @@ impl Meters {
 /// A channel's mute: yellow while the channel plays, red with its
 /// microphone struck through once muted.
 fn mute_button(ui: &mut Ui, rect: Rect, channel: usize, muted: bool, name: &str) -> bool {
-    let response = ui.interact(rect, ui.id().with(("mute", channel)), Sense::click());
+    let response = ui.interact(rect, ui.scope_id().with(("mute", channel)), Sense::click());
     let base = if muted { MUTED } else { LIVE };
     let fill = if response.hovered() {
         base.lerp_to_gamma(Color32::WHITE, 0.25)
@@ -1327,7 +1327,7 @@ fn long(kind: Kind, key: &str) -> bool {
 /// it lacks, or, where the kind of tag takes any name, one typed in.
 fn add_field(ui: &mut Ui, block: &mut Block, index: usize) {
     let kind = block.kind;
-    let id = ui.id().with(("add a field", index));
+    let id = ui.scope_id().with(("add a field", index));
     let (mut typed, mut error): (String, Option<String>) =
         ui.data(|d| d.get_temp(id)).unwrap_or_default();
     let taken = |key: &str| !kind.repeats(key) && block.fields.iter().any(|f| f.key == key);
@@ -1458,7 +1458,7 @@ pub fn marker_list(
                         // By the marker rather than the row, so what the box
                         // can undo stays with it as others come and go.
                         let edit = TextEdit::singleline(&mut m.label)
-                            .id(egui::Id::new(("marker name", m.id)))
+                            .id(egui::Id::unique(("marker name", m.id)))
                             .hint_text("name")
                             .desired_width(ui.available_width());
                         let edit = ui.add_enabled(!locked, edit);
@@ -1755,8 +1755,8 @@ mod tests {
         // either animal, wider.
         let extent = |figure: Figure| {
             let image = figure.image(36);
-            let solid: Vec<usize> = (0..image.pixels.len())
-                .filter(|&i| image.pixels[i].a() > 127)
+            let solid: Vec<usize> = (0..image.pixels().len())
+                .filter(|&i| image.pixels()[i].a() > 127)
                 .collect();
             let span = |of: fn(usize) -> usize| {
                 let values = solid.iter().map(|&i| of(i));

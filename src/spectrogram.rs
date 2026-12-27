@@ -868,9 +868,9 @@ pub(crate) mod tests {
         };
         let image = colorize(&a, 0, 0..a.columns, 48_000, &view, colorous::VIRIDIS, 400);
         let column = a.columns / 2;
-        let floor = image.pixels[column];
+        let floor = image.pixels()[column];
         let lit: Vec<Color32> = (0..400)
-            .map(|row| image.pixels[row * a.columns + column])
+            .map(|row| image.pixels()[row * a.columns + column])
             .filter(|&px| px != floor)
             .collect();
         // A bin is 19 rows tall here: in steps, each would be one colour.
@@ -886,7 +886,7 @@ pub(crate) mod tests {
         );
         // Still brightest at the tone, halfway up.
         let brightest = (0..400)
-            .max_by_key(|&row| image.pixels[row * a.columns + column].g())
+            .max_by_key(|&row| image.pixels()[row * a.columns + column].g())
             .unwrap();
         assert!(
             (190..=210).contains(&brightest),
@@ -910,7 +910,7 @@ pub(crate) mod tests {
             colorize(&a, 0, all, 48_000, &view(f_max), colorous::VIRIDIS, 400)
         };
         let (at_limit, past) = (image(24_000.0), image(96_000.0));
-        assert_eq!(at_limit.size, [a.columns, 400]);
-        assert!(at_limit.pixels == past.pixels);
+        assert_eq!(at_limit.resolution(), [a.columns, 400]);
+        assert!(at_limit.pixels() == past.pixels());
     }
 }

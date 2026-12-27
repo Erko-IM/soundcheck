@@ -8,7 +8,7 @@ use std::io::{BufReader, BufWriter, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 
-use lofty::config::{ParseOptions, WriteOptions};
+use lofty::config::ParseOptions;
 use lofty::file::AudioFile;
 use lofty::ogg::VorbisFile;
 use lofty::tag::TagExt;
@@ -16,6 +16,7 @@ use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoder, VorbisEncoderBui
 
 use super::carry::Carried;
 use super::{Encode, Frames, Spec};
+use crate::tags;
 
 /// The Ogg stream serial: one stream a file, so any serial does, and the
 /// same one each time makes a conversion done twice come out the same.
@@ -118,7 +119,7 @@ impl Encode for Writer {
         self.tags
             .set_vendor(written.vorbis_comments().vendor().to_owned());
         self.tags
-            .save_to_path(&self.path, WriteOptions::default())
+            .save_to_path(&self.path, tags::unpadded())
             .map_err(|e| format!("its tags cannot be written: {e}"))?;
         // On the disk for certain, as the original may go to the Trash next.
         File::options()

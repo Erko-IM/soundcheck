@@ -912,6 +912,19 @@ mod tests {
     }
 
     #[test]
+    fn an_ogg_grows_by_what_a_tag_does_and_no_more() {
+        let path = fixture("tagged.ogg", "grows.ogg");
+        let size = || fs::metadata(&path).unwrap().len();
+        let before = size();
+        let saved = edits_of(&path);
+        let mut edits = saved.clone();
+        edits.tags[0].fields[0].value.push_str("0123456789");
+        save(&path, &edits.changes(&saved).unwrap(), &AtomicU32::new(0)).unwrap();
+        assert_eq!(size(), before + 10);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_track_number_stays_as_it_was_written_when_another_field_changes() {
         for name in ["tagged.flac", "tagged.ogg"] {
             let path = fixture(name, &format!("track-{name}"));

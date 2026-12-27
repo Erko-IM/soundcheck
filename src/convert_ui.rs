@@ -1069,6 +1069,7 @@ mod tests {
             let events = vec![
                 egui::Event::PointerMoved(egui::pos2(250.0, 380.0)),
                 egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Point,
                     delta: Vec2::new(0.0, -delta),
                     phase: egui::TouchPhase::Move,

@@ -1,11 +1,13 @@
 //! The icons made from packaging/icon.png: on Windows the exe's own, which
 //! Explorer, the Start menu, the taskbar and Settings show, and on Windows
-//! and Linux the one the window carries. A Mac's app bundle has its own.
+//! and Linux the one the window carries. A Mac's app bundle has its own. And
+//! what LAME needs of the C compiler on an Intel Mac.
 
 use std::env;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::process::Command;
 
 const ICON: &str = "packaging/icon.png";
 
@@ -20,6 +22,9 @@ fn main() {
     println!("cargo:rerun-if-changed={ICON}");
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target == "macos" {
+        if env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "x86_64") {
+            link_compiler_library();
+        }
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -34,6 +39,18 @@ fn main() {
             .compile()
             .expect("the exe's icon and details can be built into it");
     }
+}
+
+/// LAME asks which processor it runs on through a library of the C compiler's
+/// own, which Rust leaves out on a Mac.
+fn link_compiler_library() {
+    let asked = Command::new("clang")
+        .arg("--print-runtime-dir")
+        .output()
+        .expect("clang is there, as it compiles LAME");
+    let folder = String::from_utf8(asked.stdout).expect("clang's folder is a path in text");
+    println!("cargo:rustc-link-search=native={}", folder.trim());
+    println!("cargo:rustc-link-lib=static=clang_rt.osx");
 }
 
 /// The icon's pixels, four bytes each, and how many across, as it is square.
