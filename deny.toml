@@ -21,8 +21,12 @@ yanked = "deny"
 unmaintained = "workspace"
 # chrono: nobody keeps it up, and nothing in it is known to be unsafe. It
 # reads and writes the dates that rename and search go by.
+# zbus: another program of the same user's can cut soundcheck off from
+# Linux's screen readers until it starts again, and nothing worse. zbus 6.9
+# is without that, but accesskit, which egui reaches them through, takes 5.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, with no known fault" },
+    { id = "RUSTSEC-2026-0724", reason = "screen readers on Linux only, until accesskit takes zbus 6.9" },
 ]
 
 [licenses]
