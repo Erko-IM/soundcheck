@@ -6,7 +6,9 @@ name: Packages
 # for Linux.
 # Run by hand, it leaves them as downloadable artifacts, which tries the
 # builds on real Windows and Linux. Releases come from `make release` on a
-# Mac instead, which builds its own.
+# Mac instead, which builds its own: the installer for Windows in a Linux
+# container, with MinGW rather than Microsoft's tools. So that one is built
+# here as well, and installed, tried and removed again on Windows.
 #
 # No build cache on purpose: anything able to write a cache entry would get
 # to shape the binaries.
@@ -70,3 +72,38 @@ jobs:
           path: ${{ matrix.output }}
           if-no-files-found: error
 
+  # In the container of packaging/Dockerfile, as on a Mac.
+  release-exe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Installer as in a release
+        run: |
+          docker build --tag soundcheck-builder packaging
+          docker run --rm --volume "$PWD":/src --workdir /src soundcheck-builder make ci.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soundcheck-release-exe
+          path: |
+            soundcheck-setup.exe
+            target/packages/start-test.exe
+          if-no-files-found: error
+
+  release-exe-on-windows:
+    needs: release-exe
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: soundcheck-release-exe
+      - name: Install, try and remove it
+        run: tests/installed.sh ./soundcheck-setup.exe target/packages/start-test.exe

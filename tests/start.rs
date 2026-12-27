@@ -27,7 +27,9 @@ fn sound() -> Vec<u8> {
 fn a_file_is_seen_before_the_graphics_card_is_ready_and_all_of_it_after() {
     let file = std::env::temp_dir().join(format!("soundcheck-{}.wav", std::process::id()));
     std::fs::write(&file, sound()).unwrap();
-    let mut program = Command::new(env!("CARGO_BIN_EXE_soundcheck"))
+    // The one an installer put there, if told where, or else the one just built.
+    let exe = std::env::var_os("SOUNDCHECK_EXE");
+    let mut program = Command::new(exe.unwrap_or(env!("CARGO_BIN_EXE_soundcheck").into()))
         .arg("--start")
         .arg(&file)
         .stdout(Stdio::piped())

@@ -28,7 +28,8 @@
 #   winget install --id Rustlang.Rustup -e
 #   winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 # On Linux, set up a C compiler, curl, file and ALSA's headers once, and
-# MinGW and NSIS for the exe, on Debian or Ubuntu with:
+# MinGW and NSIS for the exe, on Debian or Ubuntu, and from Debian 13 or
+# Ubuntu 26.04 on for the exe, with:
 #   sudo apt-get install -y build-essential curl file pkg-config libasound2-dev gcc-mingw-w64-x86-64 nsis
 PACKAGER_VERSION := 0.11.8
 APPS ?= /Applications
@@ -258,14 +259,29 @@ fetch = mkdir -p $(@D) && curl -fsSL -o $@.part $(1) && echo "$(2)  $@.part" | s
 # Cross-built with MinGW, as Microsoft's tools run on Windows only, and
 # named as the Windows build names it. cargo-packager warns twice that it can
 # sign the exe only on Windows; it isn't signed there either.
+#
+# Windows moves a program as it starts it, and with it each address the
+# program lists. A linker older than Rust takes, from before binutils 2.44,
+# lists offsets as well, the only entries of 32 bits (HIGHLOW), and Windows
+# can't start what it links.
 exe: packager
 	@$(CARGO_BIN)rustup target list --installed | grep -qx x86_64-pc-windows-gnu \
 		|| $(CARGO_BIN)rustup target add x86_64-pc-windows-gnu
 	rm -f target/packages/*-setup.exe
 	env CARGO_BUILD_TARGET=x86_64-pc-windows-gnu \
 		$(CARGO_BIN)cargo packager --release --formats nsis --target x86_64-pc-windows-gnu
+	@x86_64-w64-mingw32-objdump -p $(BUILD)/x86_64-pc-windows-gnu/release/soundcheck.exe \
+		| awk '/DIR64/ { listed = 1 } /HIGHLOW/ { wrong = 1 } END { exit wrong || !listed }' \
+		|| { echo "Windows can't start this soundcheck.exe: link it with binutils 2.44 or newer" >&2; exit 1; }
 	cp target/packages/*-setup.exe soundcheck-setup.exe
 	@echo "built $(CURDIR)/soundcheck-setup.exe"
+
+# The installer, and the test of a start to try on Windows what that puts
+# there (tests/installed.sh), as the Packages workflow does.
+.PHONY: ci.exe
+ci.exe: exe
+	cp "$$($(CARGO_BIN)cargo test --locked --release --target x86_64-pc-windows-gnu --test start --no-run \
+		--message-format=json | sed -n 's/.*"name":"start".*"executable":"\([^"]*\)".*/\1/p')" target/packages/start-test.exe
 
 # The deb from cargo-packager and the AppImage from appimagetool, both under
 # names that stay the same, as on Windows. appimagetool because the tools
@@ -359,7 +375,7 @@ ci.workflows: tools
 	$(MISE) x -- actionlint
 
 ci.scripts: tools
-	$(MISE) x -- shellcheck install.sh
+	$(MISE) x -- shellcheck install.sh tests/installed.sh
 
 # A push is checked from the files here, so they have to be what it pushes:
 # nothing changed or added since the last commit.

@@ -53,6 +53,7 @@ pre-push:
       priority: 4
       glob:
         - "install.sh"
+        - "tests/installed.sh"
         - "mise.toml"
       run: make ci.committed ci.scripts
     # What builds the installers. A release builds them itself, so its
